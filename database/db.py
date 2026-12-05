@@ -176,7 +176,6 @@ class Database:
     async def set_trip_prices(
         self, trips: list[datetime], price: int | None, current: datetime
     ) -> int:
-        """price=None возвращает рейсам общую цену."""
         async with self._transaction() as conn:
             cursor = await conn.executemany(
                 "UPDATE schedules SET price = ? WHERE trip_datetime = ? AND trip_datetime > ?",
@@ -224,11 +223,26 @@ class Database:
                 ],
             )
 
+    async def sheet_bookings(self, sheet_key: str) -> dict[int, tuple[str, str, str]]:
+        rows = await self._fetch_all(
+            "SELECT * FROM sheet_bookings WHERE sheet_key = ?", (sheet_key,)
+        )
+        return {r["booking_id"]: (r["trip_date"], r["trip_time"], r["user_id"]) for r in rows}
+
+    async def save_sheet_bookings(
+        self, sheet_key: str, rows: dict[int, tuple[str, str, str]]
+    ) -> None:
+        async with self._transaction() as conn:
+            await conn.execute("DELETE FROM sheet_bookings")
+            await conn.executemany(
+                "INSERT INTO sheet_bookings (booking_id, sheet_key, trip_date, trip_time, "
+                "user_id) SELECT id, ?, ?, ?, ? FROM bookings WHERE id = ?",
+                [(sheet_key, *key, booking_id) for booking_id, key in rows.items()],
+            )
+
     async def apply_sheet_edits(
         self, edits: list[SheetEdit], current: datetime
     ) -> list[EditResult]:
-        """Применяет правки из таблицы. Если то же поле рейса успели изменить через бота,
-        остаётся значение из бота."""
         results: list[EditResult] = []
         async with self._transaction() as conn:
             pending = list(edits)
@@ -249,7 +263,6 @@ class Database:
     async def _apply_sheet_edit(
         self, conn: aiosqlite.Connection, edit: SheetEdit, current: datetime
     ) -> list[EditResult] | None:
-        """None — новое время рейса пока занято другим рейсом."""
         base, changes = edit.base, edit.changes
         rows = list(await conn.execute_fetchall(
             "SELECT * FROM schedules WHERE id = ?", (base.schedule_id,)

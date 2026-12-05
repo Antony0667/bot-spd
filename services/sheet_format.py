@@ -1,5 +1,3 @@
-"""Содержимое листов Google Таблицы и разбор правок админа. Без обращений к Google API."""
-
 import re
 from collections import Counter
 from dataclasses import dataclass
@@ -15,15 +13,17 @@ SCHEDULE_HEADER = [
 ]
 BOOKINGS_HEADER = [
     "Дата поездки", "Время", "№ машины (или слот)", "Кол-во мест", "Итоговая сумма",
-    "Имя клиента", "@username", "Telegram ID", "Напоминание (20 дн.)",
+    "Имя клиента", "@username", "Telegram ID", "Напоминание (20 дн.)", "Статус",
 ]
+STATUS_COLUMN = BOOKINGS_HEADER.index("Статус")
+STATUS_ACTIVE = "Активна"
+CANCEL_STATUSES = {"отменить", "отменена"}
 
 _SHEETS_EPOCH = date(1899, 12, 30)
 _INVALID = object()
 
 
 def cell(value: object) -> object:
-    """Приводит значение из API к виду, пригодному для сравнения."""
     if value is None:
         return ""
     if isinstance(value, float) and value.is_integer():
@@ -64,7 +64,6 @@ def snapshot_row(trip: Schedule) -> SheetRow:
 
 
 def car_labels(bookings: list[Booking], trip: Schedule) -> dict[int, str | int]:
-    """Рассадка по машинам в порядке записи; кому не хватило мест — «нет места»."""
     labels: dict[int, str | int] = {}
     taken = 0
     for booking in bookings:
@@ -78,8 +77,8 @@ def car_labels(bookings: list[Booking], trip: Schedule) -> dict[int, str | int]:
     return labels
 
 
-def booking_rows(trips: list[Schedule], bookings: list[Booking]) -> list[list]:
-    rows = []
+def booking_rows(trips: list[Schedule], bookings: list[Booking]) -> dict[int, list]:
+    rows = {}
     for trip in trips:
         own = sorted(
             (b for b in bookings if b.schedule_id == trip.id), key=lambda b: b.id
@@ -88,7 +87,7 @@ def booking_rows(trips: list[Schedule], bookings: list[Booking]) -> list[list]:
         for b in own:
             remind_at = timeutils.format_datetime(b.trip_datetime + VISA_REMINDER_DELAY)
             state = "включено" if b.has_reminder else "не включено"
-            rows.append([
+            rows[b.id] = [
                 timeutils.format_date(b.trip_datetime.date()),
                 b.trip_datetime.strftime("%H:%M"),
                 labels[b.id],
@@ -98,12 +97,66 @@ def booking_rows(trips: list[Schedule], bookings: list[Booking]) -> list[list]:
                 f"@{b.username}" if b.username else "-",
                 b.user_id,
                 f"{remind_at} ({state})",
-            ])
+                STATUS_ACTIVE,
+            ]
     return rows
 
 
-def booking_key(row: list) -> tuple[str, str, str]:
-    return str(row[0]), str(row[1]), str(row[7])
+BookingKey = tuple[str, str, str]
+
+
+def booking_key(row: list) -> BookingKey:
+    return (
+        parse_date_cell(row[0]) or str(cell(row[0])).strip(),
+        parse_time_cell(row[1]) or str(cell(row[1])).strip(),
+        str(cell(row[7])).strip(),
+    )
+
+
+def current_key(booking: Booking) -> BookingKey:
+    return (
+        timeutils.format_date(booking.trip_datetime.date()),
+        booking.trip_datetime.strftime("%H:%M"),
+        str(booking.user_id),
+    )
+
+
+def is_cancel_status(row: list) -> bool:
+    return str(row[STATUS_COLUMN]).strip().lower() in CANCEL_STATUSES
+
+
+def _similarity(first: BookingKey, second: BookingKey) -> int:
+    date_same, time_same, user_same = (a == b for a, b in zip(first, second))
+    if not (user_same or (date_same and time_same)):
+        return 0
+    return date_same + time_same + user_same
+
+
+def match_bookings(
+    rows: list[list], bookings: list[Booking], written: dict[int, BookingKey],
+    current: datetime,
+) -> list[int | None]:
+    lookup = {current_key(b): b.id for b in bookings}
+    lookup.update({key: booking_id for booking_id, key in written.items()})
+    owners = [lookup.get(booking_key(row)) for row in rows]
+
+    found = set(owners)
+    missing = [b for b in bookings if b.id not in found and b.trip_datetime > current]
+    candidates = []
+    for index, row in enumerate(rows):
+        if owners[index] is not None or is_blank(row) or is_cancel_status(row):
+            continue
+        key = booking_key(row)
+        for b in missing:
+            known = [current_key(b), written.get(b.id)]
+            score = max(_similarity(key, k) for k in known if k)
+            if score:
+                candidates.append((-score, index, b.id))
+    for _, index, booking_id in sorted(candidates):
+        if owners[index] is None and booking_id not in found:
+            owners[index] = booking_id
+            found.add(booking_id)
+    return owners
 
 
 def parse_date_cell(value: object) -> str | None:
@@ -152,12 +205,11 @@ def _parse_int(value: object, low: int, high: int) -> object:
 @dataclass
 class Parsed:
     edits: list[SheetEdit]
-    invalid: list[tuple[SheetRow, str, object]]  # строка, поле, введённое значение
+    invalid: list[tuple[SheetRow, str, object]]
     unknown: list[list]
 
 
 def _editable(row: list) -> tuple:
-    """Дата, время, адрес, цена и машины — всё, что админ может менять."""
     return tuple(str(v) for v in row[:5])
 
 
@@ -172,12 +224,6 @@ def _shown(base: SheetRow) -> list:
 
 
 def _match(rows: list[list], snapshot: list[SheetRow]) -> tuple[list, list[list]]:
-    """Сопоставляет строки листа с тем, что бот записал в прошлый раз.
-
-    Столбца с ID нет, поэтому: если даты стоят на прежних местах, строки сверяются по
-    порядку; если строки сортировали, добавляли или удаляли — по дате и времени, а
-    изменённое время узнаётся, только когда на эту дату осталась ровно одна пара.
-    """
     shown = [_shown(base) for base in snapshot]
     dates = [parse_date_cell(row[0]) for row in rows]
     if len(rows) == len(snapshot) and all(d == s[0] for d, s in zip(dates, shown)):
@@ -205,11 +251,9 @@ def _match(rows: list[list], snapshot: list[SheetRow]) -> tuple[list, list[list]
 
 
 def parse_edits(values: list[list], snapshot: list[SheetRow]) -> Parsed:
-    """values — строки листа расписания без шапки."""
     rows = [row_cells(r, len(SCHEDULE_HEADER)) for r in values]
     rows = [r for r in rows if not is_blank(r)]
     result = Parsed([], [], [])
-    # Простая сортировка строк — не правка.
     if Counter(map(_editable, rows)) == Counter(_editable(_shown(b)) for b in snapshot):
         return result
 

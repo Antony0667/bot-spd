@@ -21,7 +21,7 @@ from keyboards import (
 )
 from services.sheets import SheetsSync
 from states import BookingStates
-from .common import show_main_menu, user_bottom_kb
+from .common import show_main_menu, show_start_screen, user_bottom_kb
 
 MAX_PASSENGERS = 8
 MAX_ACTIVE_BOOKINGS = 4
@@ -188,6 +188,8 @@ async def _save_booking(
     if result is BookingResult.OK:
         sheets.request()
         await state.clear()
+        await state.set_state(BookingStates.reminder)
+        await state.update_data(schedule_id=trip.id)
         await bot.send_message(
             user.id,
             texts.BOOKING_CONFIRMED.format(
@@ -199,7 +201,7 @@ async def _save_booking(
             ),
             reply_markup=bottom_kb(),
         )
-        await bot.send_message(user.id, texts.OFFER_REMINDER)
+        await bot.send_message(user.id, texts.OFFER_REMINDER, reply_markup=bottom_kb())
     elif result is BookingResult.DUPLICATE:
         await state.clear()
         await bot.send_message(
@@ -222,6 +224,15 @@ async def _save_booking(
         await _ask_date(bot, user.id, state, db)
 
 
+async def require_reminder_button(message: Message, state: FSMContext, db: Database) -> None:
+    schedule_id = (await state.get_data())["schedule_id"]
+    if not await db.has_booking(message.from_user.id, schedule_id):
+        await state.clear()
+        await show_start_screen(message, db)
+        return
+    await message.answer(texts.PRESS_REMINDER, reply_markup=bottom_kb())
+
+
 def create_router() -> Router:
     router = Router(name="booking")
     router.callback_query.register(start_booking, MenuCallback.filter(F.action == "book"))
@@ -230,5 +241,6 @@ def create_router() -> Router:
     router.callback_query.register(pick_trip, TripCallback.filter(), BookingStates.time)
     router.message.register(enter_passengers, BookingStates.passengers)
     router.message.register(reject_typed_date, date_or_time)
+    router.message.register(require_reminder_button, BookingStates.reminder)
     router.callback_query.register(stale_trip, F.data.startswith("trip:"))
     return router

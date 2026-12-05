@@ -67,4 +67,12 @@ CREATE TABLE IF NOT EXISTS sheet_rows (
     address_override TEXT,
     cars             INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS sheet_bookings (
+    booking_id INTEGER PRIMARY KEY REFERENCES bookings (id) ON DELETE CASCADE,
+    sheet_key  TEXT NOT NULL,
+    trip_date  TEXT NOT NULL,
+    trip_time  TEXT NOT NULL,
+    user_id    TEXT NOT NULL
+);
 """

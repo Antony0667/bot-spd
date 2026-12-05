@@ -1,15 +1,9 @@
-"""Двусторонняя синхронизация с Google Таблицей.
-
-Лист 0 — расписание (бот ⇄ таблица), лист 1 — записи пассажиров (бот → таблица).
-Источник правды — база бота: любая ошибка Google API не мешает работе бота, а
-следующая синхронизация приводит листы в соответствие с базой.
-"""
-
 import asyncio
 import logging
 from collections.abc import Awaitable
 from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TypeVar
 
 from aiogram import Bot
@@ -20,10 +14,11 @@ from gspread_asyncio import AsyncioGspreadClientManager
 import texts
 import timeutils
 from config import Config
-from database import Database, EditResult, SheetRow
+from database import Booking, Database, EditResult, SheetRow
+from keyboards import book_kb
 from . import sheet_format as fmt
 from .monitor import Monitor
-from .notifier import client_line, safe_send, split_blocks
+from .notifier import SendResult, client_line, safe_send, split_blocks
 
 logger = logging.getLogger(__name__)
 
@@ -41,11 +36,6 @@ class SheetsError(Exception):
 
 
 class _ClientManager(AsyncioGspreadClientManager):
-    """Библиотека по умолчанию бесконечно повторяет запросы при 429, 5xx и сбоях сети.
-
-    Здесь ошибка сразу уходит наверх: повтором служит следующий запуск по расписанию.
-    """
-
     async def handle_gspread_error(self, e, method, args, kwargs):
         raise e
 
@@ -96,7 +86,6 @@ class SheetsSync:
         self._failures = 0
 
     def request(self) -> None:
-        """Попросить обновить таблицу в фоне, не задерживая ответ пользователю."""
         if self.enabled:
             self._requested.set()
 
@@ -123,7 +112,6 @@ class SheetsSync:
             await self.sync()
 
     async def sync(self) -> SyncReport:
-        """Забрать правки из таблицы в базу, затем обновить оба листа. Не бросает исключений."""
         report = SyncReport()
         if not self.enabled:
             report.error = texts.SHEETS_DISABLED
@@ -161,14 +149,16 @@ class SheetsSync:
         schedule_ws, bookings_ws = await self._open()
         errors = []
         for step, worksheet in (
-            (self._sync_schedule, schedule_ws), (self._sync_bookings, bookings_ws)
+            (self._pull_cancellations, bookings_ws),
+            (self._sync_schedule, schedule_ws),
+            (self._sync_bookings, bookings_ws),
         ):
             try:
                 await step(worksheet, report)
             except SheetsError as error:
                 errors.append(str(error))
         if errors:
-            raise SheetsError("; ".join(errors))
+            raise SheetsError("; ".join(dict.fromkeys(errors)))
 
     async def _open(self):
         client = await _api("Вход в Google", self._manager.authorize())
@@ -192,32 +182,38 @@ class SheetsSync:
             sheets = await _api("Чтение списка листов", spreadsheet.worksheets())
         return sheets[0], sheets[1]
 
-    async def _read(self, worksheet, index: int, header: list[str]) -> list[list]:
-        """Строки листа без шапки. В пустой лист шапка записывается."""
+    async def _read(self, worksheet, index: int, header: list[str]) -> list[list] | None:
         values = await _api(
             f"Чтение листа {index}",
             worksheet.get_values(value_render_option=ValueRenderOption.unformatted),
         )
         if all(fmt.is_blank(row) for row in values):
-            await _api(
-                f"Запись шапки листа {index}",
-                worksheet.update([header], "A1", value_input_option=ValueInputOption.raw),
-            )
-            return []
-        if fmt.row_cells(values[0], len(header)) != header:
+            await self._write_header(worksheet, index, header)
+            return None
+        first = fmt.row_cells(values[0], len(header))
+        if header == fmt.BOOKINGS_HEADER and first == [*header[:-1], ""]:
+            await self._write_header(worksheet, index, header)
+        elif first != header:
             raise SheetsError(
                 f"на листе {index} в первой строке не та шапка. Бот не трогает чужие данные: "
                 f"очистите лист или верните шапку «{' | '.join(header)}»"
             )
         return values[1:]
 
-    # Лист 0: расписание
+    async def _write_header(self, worksheet, index: int, header: list[str]) -> None:
+        missing = len(header) - worksheet.col_count
+        if missing > 0:
+            await _api(f"Расширение листа {index}", worksheet.add_cols(missing))
+        await _api(
+            f"Запись шапки листа {index}",
+            worksheet.update([header], "A1", value_input_option=ValueInputOption.raw),
+        )
+
 
     async def _sync_schedule(self, worksheet, report: SyncReport) -> None:
-        values = await self._read(worksheet, 0, fmt.SCHEDULE_HEADER)
+        values = await self._read(worksheet, 0, fmt.SCHEDULE_HEADER) or []
         sheet_id = self.config.google_sheet_id
         snapshot = await self.db.sheet_snapshot(sheet_id)
-        # Пустой лист (только что очищенный) — не правка: его просто заполняем заново.
         if snapshot and any(not fmt.is_blank(row) for row in values):
             await self._pull(values, snapshot, report)
 
@@ -289,7 +285,6 @@ class SheetsSync:
     async def _write_cells(
         self, worksheet, index: int, values: list[list], desired: list[list], width: int
     ) -> None:
-        """Пишет только отличающиеся ячейки, чтобы не затирать то, что админ правит сейчас."""
         updates = []
         for n in range(max(len(values), len(desired))):
             old = fmt.row_cells(values[n], width) if n < len(values) else [""] * width
@@ -317,44 +312,121 @@ class SheetsSync:
             worksheet.batch_update(updates, value_input_option=ValueInputOption.raw),
         )
 
-    # Лист 1: записи пассажиров
+
+    async def _read_bookings(
+        self, worksheet, current: datetime
+    ) -> tuple[str, list[list], list[int | None], dict]:
+        values = await self._read(worksheet, 1, fmt.BOOKINGS_HEADER)
+        sheet_key = f"{self.config.google_sheet_id}:{worksheet.id}"
+        if values is None:
+            await self.db.save_sheet_bookings(sheet_key, {})
+            values = []
+        rows = [fmt.row_cells(raw, len(fmt.BOOKINGS_HEADER)) for raw in values]
+        written = await self.db.sheet_bookings(sheet_key)
+        bookings = await self.db.upcoming_bookings(datetime.min)
+        owners = fmt.match_bookings(rows, bookings, written, current)
+        return sheet_key, rows, owners, written
+
+    async def _pull_cancellations(self, worksheet, report: SyncReport) -> None:
+        current = timeutils.now()
+        _, rows, owners, written = await self._read_bookings(worksheet, current)
+        marked = {
+            owner for row, owner in zip(rows, owners)
+            if owner is not None and fmt.is_cancel_status(row)
+        }
+        deleted = written.keys() - set(owners)
+        cancelled = 0
+        for booking in await self.db.upcoming_bookings(current):
+            if booking.id not in marked and booking.id not in deleted:
+                continue
+            reason = texts.SHEETS_REASON_STATUS if booking.id in marked \
+                else texts.SHEETS_REASON_DELETED
+            if await self._cancel_booking(booking, reason, current, report):
+                cancelled += 1
+        if cancelled:
+            try:
+                await self.monitor.check_schedules()
+            except Exception:
+                logger.exception("Не удалось проверить расписание после отмен из таблицы")
+
+    async def _cancel_booking(
+        self, booking: Booking, reason: str, current: datetime, report: SyncReport
+    ) -> bool:
+        if await self.db.cancel_booking(
+            booking.id, booking.schedule_id, booking.user_id, current
+        ) is None:
+            return False
+        logger.info("Из таблицы: отменена бронь %s (%s)", booking.id, reason)
+        result = await safe_send(
+            self.bot, booking.user_id,
+            texts.SHEETS_BOOKING_CANCELLED_CLIENT.format(
+                date=timeutils.format_date(booking.trip_datetime.date()),
+                time=booking.trip_datetime.strftime("%H:%M"),
+            ),
+            reply_markup=book_kb(),
+        )
+        notice = texts.SHEETS_BOOKING_CANCELLED if result is SendResult.SENT \
+            else texts.SHEETS_BOOKING_CANCELLED_UNSENT
+        report.issues.append(notice.format(
+            dt=timeutils.format_datetime(booking.trip_datetime),
+            reason=reason, client=client_line(booking),
+        ))
+        return True
 
     async def _sync_bookings(self, worksheet, report: SyncReport) -> None:
-        values = await self._read(worksheet, 1, fmt.BOOKINGS_HEADER)
-        width = len(fmt.BOOKINGS_HEADER)
         current = timeutils.now()
+        sheet_key, rows, owners, written = await self._read_bookings(worksheet, current)
         trips = await self.db.upcoming_schedules(current)
-        wanted = {
-            fmt.booking_key(row): row
-            for row in fmt.booking_rows(trips, await self.db.upcoming_bookings(current))
+        wanted = fmt.booking_rows(trips, await self.db.upcoming_bookings(current))
+        marked = {
+            owner for row, owner in zip(rows, owners)
+            if owner in wanted and fmt.is_cancel_status(row)
         }
 
-        kept: list[tuple[list, list]] = []  # (что на листе, что должно быть)
-        stale: list[int] = []  # номера строк на листе
-        for number, raw in enumerate(values, 2):
-            row = fmt.row_cells(raw, width)
-            key = fmt.booking_key(row)
-            if key in wanted:
-                kept.append((row, wanted.pop(key)))
+        kept: list[tuple[list, list]] = []
+        stale: list[int] = []
+        saved: dict[int, fmt.BookingKey] = {}
+        bad_statuses = []
+        for number, (row, owner) in enumerate(zip(rows, owners), 2):
+            if owner in marked and fmt.is_cancel_status(row):
+                wanted.pop(owner, None)
+                kept.append((row, row))
+                saved[owner] = fmt.booking_key(row)
+            elif owner in wanted and owner not in marked:
+                desired = wanted.pop(owner)
+                status = str(row[fmt.STATUS_COLUMN]).strip()
+                if status and status != fmt.STATUS_ACTIVE:
+                    bad_statuses.append(texts.SHEETS_BAD_STATUS.format(
+                        value=status[:100], row=" | ".join(str(v) for v in desired[:4])
+                    ))
+                kept.append((row, desired))
+                saved[owner] = fmt.booking_key(desired)
             else:
                 stale.append(number)
+
+        added = {i: row for i, row in wanted.items() if i not in written}
+        saved.update({i: written[i] for i in wanted if i in written})
+        saved.update({i: fmt.booking_key(row) for i, row in added.items()})
 
         if stale:
             await self._delete_rows(worksheet, stale)
         if kept:
             await self._write_cells(
-                worksheet, 1, [old for old, _ in kept], [new for _, new in kept], width
+                worksheet, 1, [old for old, _ in kept], [new for _, new in kept],
+                len(fmt.BOOKINGS_HEADER),
             )
-        if wanted:
+        if added:
             await _api(
                 "Добавление записей на лист 1",
                 worksheet.append_rows(
-                    list(wanted.values()),
+                    list(added.values()),
                     value_input_option=ValueInputOption.raw,
                     table_range="A1",
                 ),
             )
-        report.booking_rows = len(kept) + len(wanted)
+        await self.db.save_sheet_bookings(sheet_key, saved)
+        report.issues.extend(bad_statuses)
+        report.booking_rows = len(kept) + len(added)
 
     async def _delete_rows(self, worksheet, numbers: list[int]) -> None:
         if worksheet.row_count - len(numbers) < 2:
@@ -365,7 +437,6 @@ class SheetsSync:
                 groups[-1][1] = number
             else:
                 groups.append([number, number])
-        # Снизу вверх, чтобы номера ещё не удалённых строк не съезжали.
         for first, last in reversed(groups):
             await _api("Удаление записей с листа 1", worksheet.delete_rows(first, last))
 

@@ -41,8 +41,6 @@ class Booking:
 
 @dataclass(frozen=True)
 class SheetRow:
-    """Строка листа расписания в том виде, в каком бот записал её в последний раз."""
-
     schedule_id: int
     trip_datetime: datetime
     price: int
@@ -54,11 +52,6 @@ class SheetRow:
 
 @dataclass(frozen=True)
 class SheetEdit:
-    """Правка админа в таблице. changes: trip, cars, price, address.
-
-    None в price или address — вернуть общее значение.
-    """
-
     base: SheetRow
     changes: dict
 
@@ -67,5 +60,5 @@ class SheetEdit:
 class EditResult:
     edit: SheetEdit
     field: str
-    status: str  # applied | conflict | busy | past
+    status: str
     bookings: tuple[Booking, ...] = ()

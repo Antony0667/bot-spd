@@ -1,5 +1,3 @@
-"""Общие ограничения для ввода через бота и через Google Таблицу."""
-
 from datetime import timedelta
 
 MAX_CARS = 50

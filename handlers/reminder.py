@@ -1,4 +1,5 @@
 from aiogram import F, Router
+from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
 
 import texts
@@ -7,9 +8,14 @@ from database import Database
 from keyboards import book_kb
 from limits import VISA_REMINDER_DELAY
 from services.sheets import SheetsSync
+from states import BookingStates
 
 
-async def set_reminder(message: Message, db: Database, sheets: SheetsSync) -> None:
+async def set_reminder(
+    message: Message, state: FSMContext, db: Database, sheets: SheetsSync
+) -> None:
+    if await state.get_state() == BookingStates.reminder.state:
+        await state.clear()
     current = timeutils.now()
     booking = await db.latest_booking(message.from_user.id, current - VISA_REMINDER_DELAY)
     if booking is None:
@@ -29,5 +35,5 @@ async def set_reminder(message: Message, db: Database, sheets: SheetsSync) -> No
 
 def create_router() -> Router:
     router = Router(name="reminder")
-    router.message.register(set_reminder, F.text == texts.BTN_REMIND)
+    router.message.register(set_reminder, F.text.in_({texts.BTN_REMIND, texts.BTN_REMIND_OLD}))
     return router
