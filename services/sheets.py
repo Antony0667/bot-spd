@@ -19,6 +19,7 @@ from keyboards import book_kb
 from . import sheet_format as fmt
 from .monitor import Monitor
 from .notifier import SendResult, client_line, safe_send, split_blocks
+from .schedule_autofill import DEFAULT_SEATS_PER_CAR
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +85,7 @@ class SheetsSync:
         self._requested = asyncio.Event()
         self._worker: asyncio.Task | None = None
         self._failures = 0
+        self._waiting: set[tuple[str, ...]] = set()
 
     def request(self) -> None:
         if self.enabled:
@@ -214,32 +216,25 @@ class SheetsSync:
         values = await self._read(worksheet, 0, fmt.SCHEDULE_HEADER) or []
         sheet_id = self.config.google_sheet_id
         snapshot = await self.db.sheet_snapshot(sheet_id)
-        if snapshot and any(not fmt.is_blank(row) for row in values):
-            await self._pull(values, snapshot, report)
+        pinned = {}
+        if any(not fmt.is_blank(row) for row in values):
+            pinned = await self._pull(values, snapshot, report)
+        else:
+            self._waiting.clear()
 
         trips = await self.db.upcoming_schedules(timeutils.now())
-        desired = [fmt.schedule_row(t) for t in trips]
-        await self._write_cells(worksheet, 0, values, desired, len(fmt.SCHEDULE_HEADER))
+        width = len(fmt.SCHEDULE_HEADER)
+        desired = _layout([fmt.schedule_row(t) for t in trips], pinned, width)
+        await self._write_cells(worksheet, 0, values, desired, width)
         await self.db.save_sheet_snapshot(sheet_id, [fmt.snapshot_row(t) for t in trips])
-        report.schedule_rows = len(desired)
+        report.schedule_rows = len(trips)
 
     async def _pull(
         self, values: list[list], snapshot: list[SheetRow], report: SyncReport
-    ) -> None:
+    ) -> dict[int, list]:
         current = timeutils.now()
-        upcoming = await self.db.upcoming_schedules(current)
-        existing = {
-            (timeutils.format_date(t.trip_datetime.date()), t.trip_datetime.strftime("%H:%M"))
-            for t in upcoming
-        }
         parsed = fmt.parse_edits(values, snapshot)
 
-        for row in parsed.unknown:
-            key = (fmt.parse_date_cell(row[0]), fmt.parse_time_cell(row[1]))
-            if key not in existing:
-                report.issues.append(texts.SHEETS_UNKNOWN_ROW.format(
-                    row=" | ".join(str(v) for v in row)
-                ))
         for base, name, value in parsed.invalid:
             if base.trip_datetime > current:
                 report.issues.append(texts.SHEETS_BAD_VALUE.format(
@@ -250,11 +245,60 @@ class SheetsSync:
         results = await self.db.apply_sheet_edits(parsed.edits, current)
         for result in results:
             self._describe(result, report)
+        waiting = await self._add_trips(parsed.unknown, bool(snapshot), current, report)
         if report.applied:
             try:
                 await self.monitor.check_schedules()
             except Exception:
                 logger.exception("Не удалось проверить расписание после правок из таблицы")
+        width = len(fmt.SCHEDULE_HEADER)
+        return {n: fmt.row_cells(values[n], width) for n in waiting}
+
+    async def _add_trips(
+        self, rows: list[fmt.UnknownRow], known_sheet: bool, current: datetime,
+        report: SyncReport,
+    ) -> list[int]:
+        waiting: dict[int, tuple[str, ...]] = {}
+        for row in rows:
+            if fmt.is_blank(row.cells[:5]):
+                continue
+            new, problem = fmt.parse_new_row(row.cells, current)
+            if problem == "past" and not known_sheet:
+                continue
+            text = " | ".join(str(v) for v in row.cells[:5])
+            existing = await self.db.find_schedule(new.trip) if new else None
+            if existing:
+                same = (new.address, new.price, new.cars) == (
+                    existing.address, existing.price, existing.cars_count
+                )
+                if known_sheet and not same:
+                    report.issues.append(texts.SHEETS_TRIP_EXISTS.format(row=text))
+            elif row.ambiguous and problem != "incomplete":
+                report.issues.append(texts.SHEETS_UNKNOWN_ROW.format(row=text))
+            elif new:
+                await self._create_trip(new, report)
+            else:
+                key = tuple(str(v) for v in row.cells[:5])
+                waiting[row.position] = key
+                if key not in self._waiting:
+                    report.issues.append(texts.SHEETS_ROW_WAITING.format(
+                        reason=texts.SHEETS_ROW_PROBLEMS[problem], row=text
+                    ))
+        self._waiting = set(waiting.values())
+        return list(waiting)
+
+    async def _create_trip(self, new: fmt.NewTrip, report: SyncReport) -> None:
+        if not await self.db.add_schedule(
+            new.trip, new.cars, DEFAULT_SEATS_PER_CAR, new.price, new.address
+        ):
+            return
+        report.applied += 1
+        dt = timeutils.format_datetime(new.trip)
+        logger.info("Из таблицы: создан рейс %s", dt)
+        report.issues.append(texts.SHEETS_TRIP_CREATED.format(
+            dt=dt, cars=new.cars, seats=DEFAULT_SEATS_PER_CAR,
+            total=new.cars * DEFAULT_SEATS_PER_CAR, price=new.price, address=new.address,
+        ))
 
     def _describe(self, result: EditResult, report: SyncReport) -> None:
         base = result.edit.base
@@ -439,6 +483,12 @@ class SheetsSync:
                 groups.append([number, number])
         for first, last in reversed(groups):
             await _api("Удаление записей с листа 1", worksheet.delete_rows(first, last))
+
+
+def _layout(rows: list[list], pinned: dict[int, list], width: int) -> list[list]:
+    queue = iter(rows)
+    size = max(len(rows) + len(pinned), max(pinned, default=-1) + 1)
+    return [pinned[n] if n in pinned else next(queue, [""] * width) for n in range(size)]
 
 
 def _same(old: object, new: object) -> bool:

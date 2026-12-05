@@ -17,7 +17,7 @@ BOOKINGS_HEADER = [
 ]
 STATUS_COLUMN = BOOKINGS_HEADER.index("Статус")
 STATUS_ACTIVE = "Активна"
-CANCEL_STATUSES = {"отменить", "отменена"}
+CANCEL_STATUSES = {"отмена", "отменить", "отменена"}
 
 _SHEETS_EPOCH = date(1899, 12, 30)
 _INVALID = object()
@@ -202,11 +202,56 @@ def _parse_int(value: object, low: int, high: int) -> object:
     return value
 
 
+def schedule_cells(row: list) -> list:
+    cells = row_cells(row, len(SCHEDULE_HEADER))
+    cells[0] = parse_date_cell(cells[0]) or cells[0]
+    cells[1] = parse_time_cell(cells[1]) or cells[1]
+    return cells
+
+
+@dataclass(frozen=True)
+class NewTrip:
+    trip: datetime
+    address: str
+    price: int
+    cars: int
+
+
+def parse_new_row(row: list, current: datetime) -> tuple[NewTrip | None, str | None]:
+    if any(str(v).strip() == "" for v in row[:5]):
+        return None, "incomplete"
+    day, time = parse_date_cell(row[0]), parse_time_cell(row[1])
+    if day is None:
+        return None, "date"
+    trip = timeutils.parse_datetime(f"{time} {day}") if time else None
+    if trip is None:
+        return None, "time"
+    if trip <= current:
+        return None, "past"
+    address = str(row[2]).strip()
+    if len(address) > MAX_ADDRESS:
+        return None, "address"
+    price = _parse_int(row[3], 1, MAX_PRICE)
+    if price is _INVALID:
+        return None, "price"
+    cars = _parse_int(row[4], 1, MAX_CARS)
+    if cars is _INVALID:
+        return None, "cars"
+    return NewTrip(trip, address, price, cars), None
+
+
+@dataclass(frozen=True)
+class UnknownRow:
+    position: int
+    cells: list
+    ambiguous: bool
+
+
 @dataclass
 class Parsed:
     edits: list[SheetEdit]
     invalid: list[tuple[SheetRow, str, object]]
-    unknown: list[list]
+    unknown: list[UnknownRow]
 
 
 def _editable(row: list) -> tuple:
@@ -223,7 +268,9 @@ def _shown(base: SheetRow) -> list:
     ]
 
 
-def _match(rows: list[list], snapshot: list[SheetRow]) -> tuple[list, list[list]]:
+def _match(
+    rows: list[list], snapshot: list[SheetRow]
+) -> tuple[list, list[tuple[list, bool]]]:
     shown = [_shown(base) for base in snapshot]
     dates = [parse_date_cell(row[0]) for row in rows]
     if len(rows) == len(snapshot) and all(d == s[0] for d, s in zip(dates, shown)):
@@ -246,18 +293,37 @@ def _match(rows: list[list], snapshot: list[SheetRow]) -> tuple[list, list[list]
             index = next(i for key, i in free.items() if key[0] == day)
             pairs.append((row, snapshot[index]))
         else:
-            unknown.append(row)
+            unknown.append((row, spare[day] > 0))
     return pairs, unknown
 
 
+def _slot(row: list) -> tuple[str | None, str | None]:
+    return parse_date_cell(row[0]), parse_time_cell(row[1])
+
+
+def _split_typed(rows: list[list], snapshot: list[SheetRow]) -> tuple[list[list], list[list]]:
+    known = {_slot(_shown(base)) for base in snapshot}
+    taken = {_slot(r) for r in rows if not is_blank(r[5:])}
+    written, typed = [], []
+    for row in rows:
+        new = is_blank(row[5:]) and (_slot(row) not in known or _slot(row) in taken)
+        (typed if new else written).append(row)
+    return written, typed
+
+
 def parse_edits(values: list[list], snapshot: list[SheetRow]) -> Parsed:
-    rows = [row_cells(r, len(SCHEDULE_HEADER)) for r in values]
-    rows = [r for r in rows if not is_blank(r)]
+    numbered = [(n, schedule_cells(r)) for n, r in enumerate(values)]
+    numbered = [(n, r) for n, r in numbered if not is_blank(r)]
+    positions = {id(r): n for n, r in numbered}
+    rows = [r for _, r in numbered]
     result = Parsed([], [], [])
     if Counter(map(_editable, rows)) == Counter(_editable(_shown(b)) for b in snapshot):
         return result
 
-    pairs, result.unknown = _match(rows, snapshot)
+    written, typed = _split_typed(rows, snapshot)
+    pairs, unknown = _match(written, snapshot)
+    unknown += [(r, False) for r in typed]
+    result.unknown = [UnknownRow(positions[id(r)], r, ambiguous) for r, ambiguous in unknown]
     for row, base in pairs:
         was = _shown(base)
         changes: dict = {}

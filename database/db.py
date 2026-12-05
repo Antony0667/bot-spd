@@ -378,6 +378,22 @@ class Database:
             )
             return schedule_id
 
+    async def add_schedule(
+        self, trip: datetime, cars: int, seats_per_car: int, price: int, address: str
+    ) -> bool:
+        trip_iso = timeutils.to_iso(trip)
+        async with self._transaction() as conn:
+            cursor = await conn.execute(
+                "INSERT INTO schedules (trip_datetime, cars_count, seats_per_car, total_seats, "
+                "price, pickup_address) VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (trip_datetime) DO NOTHING",
+                (trip_iso, cars, seats_per_car, cars * seats_per_car, price, address),
+            )
+            if cursor.rowcount != 1:
+                return False
+            await conn.execute("DELETE FROM cancelled_trips WHERE trip_datetime = ?", (trip_iso,))
+            return True
+
     async def delete_schedule(
         self, schedule_id: int, trip: datetime, current: datetime
     ) -> list[Booking] | None:
