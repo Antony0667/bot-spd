@@ -25,6 +25,7 @@ class DateCallback(CallbackData, prefix="date"):
 class TripCallback(CallbackData, prefix="trip"):
     schedule_id: int
     stamp: str
+    price: int
 
 
 def trip_stamp(value: datetime) -> str:
@@ -110,9 +111,9 @@ def trips_kb(trips: list[Schedule]) -> InlineKeyboardMarkup:
     return _column([
         (
             texts.TRIP_BUTTON.format(
-                dt=timeutils.format_datetime(t.trip_datetime), free=t.free_seats
+                dt=timeutils.format_datetime(t.trip_datetime), free=t.free_seats, price=t.price
             ),
-            TripCallback(schedule_id=t.id, stamp=trip_stamp(t.trip_datetime)),
+            TripCallback(schedule_id=t.id, stamp=trip_stamp(t.trip_datetime), price=t.price),
         )
         for t in trips
     ])
@@ -144,6 +145,15 @@ def admin_menu_kb() -> InlineKeyboardMarkup:
         (texts.BTN_ADMIN_ADDRESS, AdminCallback(action="address")),
         (texts.BTN_ADMIN_BOOKINGS, AdminCallback(action="bookings")),
         (texts.BTN_ADMIN_DELETE, AdminCallback(action="delete")),
+        (texts.BTN_ADMIN_PRICE, AdminCallback(action="price")),
+        (texts.BTN_ADMIN_SYNC, AdminCallback(action="sync")),
+    ])
+
+
+def price_target_kb(price: int) -> InlineKeyboardMarkup:
+    return _column([
+        (texts.BTN_PRICE_COMMON.format(price=price), AdminCallback(action="price_common")),
+        (texts.BTN_PRICE_TRIP, AdminCallback(action="price_trip")),
     ])
 
 

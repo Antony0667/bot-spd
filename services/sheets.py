@@ -1,0 +1,374 @@
+"""Двусторонняя синхронизация с Google Таблицей.
+
+Лист 0 — расписание (бот ⇄ таблица), лист 1 — записи пассажиров (бот → таблица).
+Источник правды — база бота: любая ошибка Google API не мешает работе бота, а
+следующая синхронизация приводит листы в соответствие с базой.
+"""
+
+import asyncio
+import logging
+from collections.abc import Awaitable
+from contextlib import suppress
+from dataclasses import dataclass, field
+from typing import TypeVar
+
+from aiogram import Bot
+from google.oauth2.service_account import Credentials
+from gspread.utils import ValueInputOption, ValueRenderOption, rowcol_to_a1
+from gspread_asyncio import AsyncioGspreadClientManager
+
+import texts
+import timeutils
+from config import Config
+from database import Database, EditResult, SheetRow
+from . import sheet_format as fmt
+from .monitor import Monitor
+from .notifier import client_line, safe_send, split_blocks
+
+logger = logging.getLogger(__name__)
+
+SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
+HTTP_TIMEOUT = 30
+SYNC_TIMEOUT = 180
+DEBOUNCE = 1.0
+ALERT_AFTER_FAILURES = 3
+
+T = TypeVar("T")
+
+
+class SheetsError(Exception):
+    pass
+
+
+class _ClientManager(AsyncioGspreadClientManager):
+    """Библиотека по умолчанию бесконечно повторяет запросы при 429, 5xx и сбоях сети.
+
+    Здесь ошибка сразу уходит наверх: повтором служит следующий запуск по расписанию.
+    """
+
+    async def handle_gspread_error(self, e, method, args, kwargs):
+        raise e
+
+    async def handle_requests_error(self, e, method, args, kwargs):
+        raise e
+
+
+def create_manager(credentials_path: str) -> AsyncioGspreadClientManager:
+    def credentials() -> Credentials:
+        return Credentials.from_service_account_file(credentials_path, scopes=SCOPES)
+
+    return _ClientManager(credentials)
+
+
+async def _api(action: str, request: Awaitable[T]) -> T:
+    try:
+        return await request
+    except Exception as error:
+        detail = str(error) or str(error.__cause__ or "")
+        raise SheetsError(f"{action}: {type(error).__name__} {detail}".strip()[:500]) from error
+
+
+@dataclass
+class SyncReport:
+    error: str | None = None
+    applied: int = 0
+    schedule_rows: int = 0
+    booking_rows: int = 0
+    issues: list[str] = field(default_factory=list)
+
+
+class SheetsSync:
+    def __init__(
+        self, bot: Bot, db: Database, config: Config, monitor: Monitor,
+        manager: AsyncioGspreadClientManager | None = None,
+    ) -> None:
+        self.bot = bot
+        self.db = db
+        self.config = config
+        self.monitor = monitor
+        self.enabled = bool(config.google_sheet_id and config.google_credentials_path)
+        self._manager = manager
+        if self.enabled and manager is None:
+            self._manager = create_manager(config.google_credentials_path)
+        self._lock = asyncio.Lock()
+        self._requested = asyncio.Event()
+        self._worker: asyncio.Task | None = None
+        self._failures = 0
+
+    def request(self) -> None:
+        """Попросить обновить таблицу в фоне, не задерживая ответ пользователю."""
+        if self.enabled:
+            self._requested.set()
+
+    def start(self) -> None:
+        if self.enabled:
+            self._worker = asyncio.create_task(self._work())
+        else:
+            logger.warning(
+                "Google Таблица не подключена: задайте GOOGLE_CREDENTIALS_PATH и GOOGLE_SHEET_ID"
+            )
+
+    async def stop(self) -> None:
+        if self._worker:
+            self._worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._worker
+            self._worker = None
+
+    async def _work(self) -> None:
+        while True:
+            await self._requested.wait()
+            await asyncio.sleep(DEBOUNCE)
+            self._requested.clear()
+            await self.sync()
+
+    async def sync(self) -> SyncReport:
+        """Забрать правки из таблицы в базу, затем обновить оба листа. Не бросает исключений."""
+        report = SyncReport()
+        if not self.enabled:
+            report.error = texts.SHEETS_DISABLED
+            return report
+        async with self._lock:
+            try:
+                await asyncio.wait_for(self._sync(report), SYNC_TIMEOUT)
+            except SheetsError as error:
+                report.error = str(error)
+                logger.error("Синхронизация с Google Таблицей не удалась: %s", error)
+            except TimeoutError:
+                report.error = "Google API не ответил вовремя"
+                logger.error("Синхронизация с Google Таблицей: превышено время ожидания")
+            except Exception as error:
+                report.error = f"{type(error).__name__}: {error}"[:500]
+                logger.exception("Ошибка синхронизации с Google Таблицей")
+            try:
+                await self._tell_admin(report)
+            except Exception:
+                logger.exception("Не удалось сообщить админу о синхронизации")
+        return report
+
+    async def _tell_admin(self, report: SyncReport) -> None:
+        blocks = list(report.issues)
+        if report.error:
+            self._failures += 1
+            if self._failures == ALERT_AFTER_FAILURES:
+                blocks.append(texts.SHEETS_FAILING.format(error=report.error))
+        else:
+            self._failures = 0
+        for message in split_blocks(blocks, "\n\n"):
+            await safe_send(self.bot, self.config.admin_id, message)
+
+    async def _sync(self, report: SyncReport) -> None:
+        schedule_ws, bookings_ws = await self._open()
+        errors = []
+        for step, worksheet in (
+            (self._sync_schedule, schedule_ws), (self._sync_bookings, bookings_ws)
+        ):
+            try:
+                await step(worksheet, report)
+            except SheetsError as error:
+                errors.append(str(error))
+        if errors:
+            raise SheetsError("; ".join(errors))
+
+    async def _open(self):
+        client = await _api("Вход в Google", self._manager.authorize())
+        http = getattr(getattr(client, "gc", None), "http_client", None)
+        if http is not None:
+            http.set_timeout(HTTP_TIMEOUT)
+        spreadsheet = await _api(
+            "Открытие таблицы", client.open_by_key(self.config.google_sheet_id)
+        )
+        sheets = await _api("Чтение списка листов", spreadsheet.worksheets())
+        wanted = (
+            ("Расписание и машины", fmt.SCHEDULE_HEADER),
+            ("Записи пассажиров", fmt.BOOKINGS_HEADER),
+        )
+        if len(sheets) < len(wanted):
+            for title, header in wanted[len(sheets):]:
+                await _api(
+                    f"Создание листа «{title}»",
+                    spreadsheet.add_worksheet(title, rows=1000, cols=len(header)),
+                )
+            sheets = await _api("Чтение списка листов", spreadsheet.worksheets())
+        return sheets[0], sheets[1]
+
+    async def _read(self, worksheet, index: int, header: list[str]) -> list[list]:
+        """Строки листа без шапки. В пустой лист шапка записывается."""
+        values = await _api(
+            f"Чтение листа {index}",
+            worksheet.get_values(value_render_option=ValueRenderOption.unformatted),
+        )
+        if all(fmt.is_blank(row) for row in values):
+            await _api(
+                f"Запись шапки листа {index}",
+                worksheet.update([header], "A1", value_input_option=ValueInputOption.raw),
+            )
+            return []
+        if fmt.row_cells(values[0], len(header)) != header:
+            raise SheetsError(
+                f"на листе {index} в первой строке не та шапка. Бот не трогает чужие данные: "
+                f"очистите лист или верните шапку «{' | '.join(header)}»"
+            )
+        return values[1:]
+
+    # Лист 0: расписание
+
+    async def _sync_schedule(self, worksheet, report: SyncReport) -> None:
+        values = await self._read(worksheet, 0, fmt.SCHEDULE_HEADER)
+        sheet_id = self.config.google_sheet_id
+        snapshot = await self.db.sheet_snapshot(sheet_id)
+        # Пустой лист (только что очищенный) — не правка: его просто заполняем заново.
+        if snapshot and any(not fmt.is_blank(row) for row in values):
+            await self._pull(values, snapshot, report)
+
+        trips = await self.db.upcoming_schedules(timeutils.now())
+        desired = [fmt.schedule_row(t) for t in trips]
+        await self._write_cells(worksheet, 0, values, desired, len(fmt.SCHEDULE_HEADER))
+        await self.db.save_sheet_snapshot(sheet_id, [fmt.snapshot_row(t) for t in trips])
+        report.schedule_rows = len(desired)
+
+    async def _pull(
+        self, values: list[list], snapshot: list[SheetRow], report: SyncReport
+    ) -> None:
+        current = timeutils.now()
+        upcoming = await self.db.upcoming_schedules(current)
+        existing = {
+            (timeutils.format_date(t.trip_datetime.date()), t.trip_datetime.strftime("%H:%M"))
+            for t in upcoming
+        }
+        parsed = fmt.parse_edits(values, snapshot)
+
+        for row in parsed.unknown:
+            key = (fmt.parse_date_cell(row[0]), fmt.parse_time_cell(row[1]))
+            if key not in existing:
+                report.issues.append(texts.SHEETS_UNKNOWN_ROW.format(
+                    row=" | ".join(str(v) for v in row)
+                ))
+        for base, name, value in parsed.invalid:
+            if base.trip_datetime > current:
+                report.issues.append(texts.SHEETS_BAD_VALUE.format(
+                    dt=timeutils.format_datetime(base.trip_datetime),
+                    field=texts.SHEETS_FIELDS[name], value=str(value)[:100],
+                ))
+
+        results = await self.db.apply_sheet_edits(parsed.edits, current)
+        for result in results:
+            self._describe(result, report)
+        if report.applied:
+            try:
+                await self.monitor.check_schedules()
+            except Exception:
+                logger.exception("Не удалось проверить расписание после правок из таблицы")
+
+    def _describe(self, result: EditResult, report: SyncReport) -> None:
+        base = result.edit.base
+        dt = timeutils.format_datetime(base.trip_datetime)
+        if result.status == "applied":
+            report.applied += 1
+            logger.info(
+                "Из таблицы: рейс %s, %s = %r", dt, result.field,
+                result.edit.changes[result.field],
+            )
+            if result.field == "trip" and result.bookings:
+                lines = [f"{n}. {client_line(b)}" for n, b in enumerate(result.bookings, 1)]
+                report.issues.append("\n".join([
+                    texts.SHEETS_TRIP_MOVED.format(
+                        old=dt,
+                        new=timeutils.format_datetime(result.edit.changes["trip"]),
+                    ),
+                    *lines,
+                ]))
+            return
+        template = {
+            "conflict": texts.SHEETS_CONFLICT,
+            "busy": texts.SHEETS_TIME_BUSY,
+            "past": texts.SHEETS_TIME_PAST,
+        }[result.status]
+        report.issues.append(template.format(dt=dt, field=texts.SHEETS_FIELDS[result.field]))
+
+    async def _write_cells(
+        self, worksheet, index: int, values: list[list], desired: list[list], width: int
+    ) -> None:
+        """Пишет только отличающиеся ячейки, чтобы не затирать то, что админ правит сейчас."""
+        updates = []
+        for n in range(max(len(values), len(desired))):
+            old = fmt.row_cells(values[n], width) if n < len(values) else [""] * width
+            new = desired[n] if n < len(desired) else [""] * width
+            column = 0
+            while column < width:
+                if _same(old[column], new[column]):
+                    column += 1
+                    continue
+                end = column
+                while end < width and not _same(old[end], new[end]):
+                    end += 1
+                updates.append({
+                    "range": f"{rowcol_to_a1(n + 2, column + 1)}:{rowcol_to_a1(n + 2, end)}",
+                    "values": [new[column:end]],
+                })
+                column = end
+        if not updates:
+            return
+        missing = len(desired) + 1 - worksheet.row_count
+        if missing > 0:
+            await _api(f"Расширение листа {index}", worksheet.add_rows(missing))
+        await _api(
+            f"Обновление листа {index}",
+            worksheet.batch_update(updates, value_input_option=ValueInputOption.raw),
+        )
+
+    # Лист 1: записи пассажиров
+
+    async def _sync_bookings(self, worksheet, report: SyncReport) -> None:
+        values = await self._read(worksheet, 1, fmt.BOOKINGS_HEADER)
+        width = len(fmt.BOOKINGS_HEADER)
+        current = timeutils.now()
+        trips = await self.db.upcoming_schedules(current)
+        wanted = {
+            fmt.booking_key(row): row
+            for row in fmt.booking_rows(trips, await self.db.upcoming_bookings(current))
+        }
+
+        kept: list[tuple[list, list]] = []  # (что на листе, что должно быть)
+        stale: list[int] = []  # номера строк на листе
+        for number, raw in enumerate(values, 2):
+            row = fmt.row_cells(raw, width)
+            key = fmt.booking_key(row)
+            if key in wanted:
+                kept.append((row, wanted.pop(key)))
+            else:
+                stale.append(number)
+
+        if stale:
+            await self._delete_rows(worksheet, stale)
+        if kept:
+            await self._write_cells(
+                worksheet, 1, [old for old, _ in kept], [new for _, new in kept], width
+            )
+        if wanted:
+            await _api(
+                "Добавление записей на лист 1",
+                worksheet.append_rows(
+                    list(wanted.values()),
+                    value_input_option=ValueInputOption.raw,
+                    table_range="A1",
+                ),
+            )
+        report.booking_rows = len(kept) + len(wanted)
+
+    async def _delete_rows(self, worksheet, numbers: list[int]) -> None:
+        if worksheet.row_count - len(numbers) < 2:
+            await _api("Расширение листа 1", worksheet.add_rows(1))
+        groups: list[list[int]] = []
+        for number in numbers:
+            if groups and number == groups[-1][1] + 1:
+                groups[-1][1] = number
+            else:
+                groups.append([number, number])
+        # Снизу вверх, чтобы номера ещё не удалённых строк не съезжали.
+        for first, last in reversed(groups):
+            await _api("Удаление записей с листа 1", worksheet.delete_rows(first, last))
+
+
+def _same(old: object, new: object) -> bool:
+    return type(old) is type(new) and old == new

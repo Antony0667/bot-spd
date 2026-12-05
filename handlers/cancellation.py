@@ -6,6 +6,7 @@ import texts
 import timeutils
 from database import Database
 from keyboards import CancelBookingCallback, MenuCallback, bookings_kb, cancel_only_kb
+from services.sheets import SheetsSync
 
 
 async def list_bookings(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
@@ -21,7 +22,8 @@ async def list_bookings(callback: CallbackQuery, state: FSMContext, db: Database
 
 
 async def cancel_booking(
-    callback: CallbackQuery, callback_data: CancelBookingCallback, db: Database
+    callback: CallbackQuery, callback_data: CancelBookingCallback, db: Database,
+    sheets: SheetsSync,
 ) -> None:
     cancelled = await db.cancel_booking(
         callback_data.booking_id, callback_data.schedule_id,
@@ -30,6 +32,7 @@ async def cancel_booking(
     if cancelled is None:
         await callback.answer(texts.BOOKING_NOT_FOUND, show_alert=True)
         return
+    sheets.request()
     await callback.answer()
     booking, had_reminder = cancelled
     if had_reminder:

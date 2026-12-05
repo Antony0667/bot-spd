@@ -19,6 +19,7 @@ from keyboards import (
     trip_stamp,
     trips_kb,
 )
+from services.sheets import SheetsSync
 from states import BookingStates
 from .common import show_main_menu, user_bottom_kb
 
@@ -52,7 +53,7 @@ async def _ask_date(
     if not days:
         await state.clear()
         await bot.send_message(chat_id, texts.NO_DATES.format(count=passengers))
-        await show_main_menu(bot, chat_id)
+        await show_main_menu(bot, chat_id, db)
         return
     await state.set_state(BookingStates.date)
     await bot.send_message(chat_id, prompt, reply_markup=dates_kb(days))
@@ -89,7 +90,7 @@ async def start_booking(
     if limit is not None:
         if len(await db.user_bookings(callback.from_user.id, timeutils.now())) >= limit:
             await callback.bot.send_message(callback.from_user.id, texts.BOOKING_LIMIT)
-            await show_main_menu(callback.bot, callback.from_user.id)
+            await show_main_menu(callback.bot, callback.from_user.id, db)
             return
     await state.set_state(BookingStates.passengers)
     await callback.bot.send_message(callback.from_user.id, texts.ASK_PASSENGERS)
@@ -125,6 +126,7 @@ async def pick_trip(
     state: FSMContext,
     db: Database,
     config: Config,
+    sheets: SheetsSync,
 ) -> None:
     passengers = (await state.get_data())["passengers"]
     trip = await _available_trip(db, callback_data.schedule_id, passengers)
@@ -132,12 +134,18 @@ async def pick_trip(
         await callback.answer(texts.TRIP_UNAVAILABLE, show_alert=True)
         await _ask_date(callback.bot, callback.from_user.id, state, db)
         return
+    if trip.price != callback_data.price:
+        await callback.answer(texts.PRICE_CHANGED, show_alert=True)
+        await _show_trips(
+            callback.bot, callback.from_user.id, state, db, trip.trip_datetime.date()
+        )
+        return
     if await db.has_booking(callback.from_user.id, trip.id):
         await callback.answer(texts.ALREADY_BOOKED, show_alert=True)
         return
 
     await callback.answer()
-    await _save_booking(callback.bot, callback.from_user, state, db, config, trip)
+    await _save_booking(callback.bot, callback.from_user, state, db, config, sheets, trip)
 
 
 async def _answer_stale(
@@ -160,7 +168,8 @@ async def stale_trip(callback: CallbackQuery, db: Database) -> None:
 
 
 async def _save_booking(
-    bot: Bot, user: User, state: FSMContext, db: Database, config: Config, trip: Schedule
+    bot: Bot, user: User, state: FSMContext, db: Database, config: Config,
+    sheets: SheetsSync, trip: Schedule,
 ) -> None:
     passengers = (await state.get_data())["passengers"]
     result = await db.create_booking(
@@ -173,16 +182,20 @@ async def _save_booking(
         current=timeutils.now(),
         max_active=_booking_limit(user.id, config),
         expected_trip=trip.trip_datetime,
+        expected_price=trip.price,
     )
 
     if result is BookingResult.OK:
+        sheets.request()
         await state.clear()
         await bot.send_message(
             user.id,
             texts.BOOKING_CONFIRMED.format(
                 dt=timeutils.format_datetime(trip.trip_datetime),
                 count=passengers,
-                address=await db.get_pickup_address(),
+                price=trip.price,
+                total=trip.price * passengers,
+                address=trip.address,
             ),
             reply_markup=bottom_kb(),
         )
@@ -192,13 +205,16 @@ async def _save_booking(
         await bot.send_message(
             user.id, texts.ALREADY_BOOKED, reply_markup=await user_bottom_kb(db, user.id)
         )
-        await show_main_menu(bot, user.id)
+        await show_main_menu(bot, user.id, db)
     elif result is BookingResult.LIMIT:
         await state.clear()
         await bot.send_message(
             user.id, texts.BOOKING_LIMIT, reply_markup=await user_bottom_kb(db, user.id)
         )
-        await show_main_menu(bot, user.id)
+        await show_main_menu(bot, user.id, db)
+    elif result is BookingResult.PRICE_CHANGED:
+        await bot.send_message(user.id, texts.PRICE_CHANGED)
+        await _show_trips(bot, user.id, state, db, trip.trip_datetime.date())
     else:
         await bot.send_message(
             user.id, texts.TRIP_GONE, reply_markup=await user_bottom_kb(db, user.id)

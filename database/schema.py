@@ -1,4 +1,5 @@
 DEFAULT_PICKUP_ADDRESS = "Нови-Сад, парковка у ЖД вокзала"
+DEFAULT_PRICE = 2200
 
 VISA_REMINDERS_TABLE = """
 CREATE TABLE IF NOT EXISTS visa_reminders (
@@ -22,7 +23,9 @@ CREATE TABLE IF NOT EXISTS schedules (
     trip_datetime TEXT    NOT NULL UNIQUE,
     cars_count    INTEGER NOT NULL CHECK (cars_count >= 0),
     seats_per_car INTEGER NOT NULL CHECK (seats_per_car >= 1),
-    total_seats   INTEGER NOT NULL
+    total_seats   INTEGER NOT NULL,
+    price          INTEGER,
+    pickup_address TEXT
 );
 
 CREATE TABLE IF NOT EXISTS cancelled_trips (
@@ -39,6 +42,7 @@ CREATE TABLE IF NOT EXISTS bookings (
     passengers_count INTEGER NOT NULL CHECK (passengers_count BETWEEN 1 AND 10),
     reminded_24h     INTEGER NOT NULL DEFAULT 0,
     created_at       TEXT    NOT NULL,
+    price_per_seat   INTEGER,
     UNIQUE (user_id, schedule_id)
 );
 
@@ -51,5 +55,16 @@ CREATE TABLE IF NOT EXISTS overbooking_alerts (
 
 CREATE TABLE IF NOT EXISTS overbooking_notices (
     booking_id INTEGER PRIMARY KEY REFERENCES bookings (id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS sheet_rows (
+    position         INTEGER PRIMARY KEY,
+    schedule_id      INTEGER NOT NULL,
+    trip_datetime    TEXT    NOT NULL,
+    price            INTEGER NOT NULL,
+    price_override   INTEGER,
+    address          TEXT    NOT NULL,
+    address_override TEXT,
+    cars             INTEGER NOT NULL
 );
 """

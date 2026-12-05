@@ -3,3 +3,6 @@ aiosqlite>=0.20
 APScheduler>=3.10,<4
 python-dotenv>=1.0
 tzdata>=2024.1
+gspread-asyncio>=2.0,<3
+gspread>=6.0,<7
+google-auth>=2.0

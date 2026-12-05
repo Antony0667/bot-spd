@@ -7,11 +7,15 @@ from database import Database
 from .cleanup import cleanup_old_data
 from .monitor import Monitor
 from .schedule_autofill import ensure_two_months_schedule
+from .sheets import SheetsSync
 
 INTERVAL_MINUTES = 10
+SHEETS_INTERVAL_MINUTES = 2
 
 
-def create_scheduler(monitor: Monitor, db: Database) -> AsyncIOScheduler:
+def create_scheduler(
+    monitor: Monitor, db: Database, sheets: SheetsSync
+) -> AsyncIOScheduler:
     scheduler = AsyncIOScheduler(timezone=timeutils.TZ)
     scheduler.add_job(
         monitor.run,
@@ -46,4 +50,15 @@ def create_scheduler(monitor: Monitor, db: Database) -> AsyncIOScheduler:
         coalesce=True,
         misfire_grace_time=None,
     )
+    if sheets.enabled:
+        scheduler.add_job(
+            sheets.sync,
+            trigger="interval",
+            minutes=SHEETS_INTERVAL_MINUTES,
+            next_run_time=datetime.now(timeutils.TZ),
+            id="sheets",
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=None,
+        )
     return scheduler

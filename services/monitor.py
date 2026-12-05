@@ -222,20 +222,21 @@ class Monitor:
                     logger.exception("Не удалось проверить места рейса %s", schedule_id)
                     no_seat.update(b.id for b in due if b.schedule_id == schedule_id)
 
-            address = await self.db.get_pickup_address()
             for booking in due:
                 if booking.id in no_seat:
                     continue
                 try:
-                    await self._send_reminder(booking, address)
+                    await self._send_reminder(booking)
                 except Exception:
                     logger.exception("Не удалось обработать напоминание по брони %s", booking.id)
 
-    async def _send_reminder(self, booking: Booking, address: str) -> None:
+    async def _send_reminder(self, booking: Booking) -> None:
         dt = timeutils.format_datetime(booking.trip_datetime)
         result = await safe_send(
             self.bot, booking.user_id,
-            texts.REMINDER.format(dt=dt, count=booking.passengers_count, address=address),
+            texts.REMINDER.format(
+                dt=dt, count=booking.passengers_count, address=booking.address
+            ),
         )
         if result is SendResult.FAILED:
             return
