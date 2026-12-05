@@ -5,7 +5,6 @@ class BookingStates(StatesGroup):
     passengers = State()
     date = State()
     time = State()
-    phone = State()
 
 
 class AdminStates(StatesGroup):

@@ -13,19 +13,16 @@ from database import BookingResult, Database, Schedule
 from keyboards import (
     DateCallback,
     MenuCallback,
-    SkipPhoneCallback,
     TripCallback,
     bottom_kb,
     dates_kb,
-    phone_kb,
-    skip_phone_kb,
     trip_stamp,
     trips_kb,
 )
 from states import BookingStates
-from .common import reset_dialog, show_main_menu, user_bottom_kb
+from .common import show_main_menu, user_bottom_kb
 
-MAX_PASSENGERS = 10
+MAX_PASSENGERS = 8
 MAX_ACTIVE_BOOKINGS = 4
 
 
@@ -87,7 +84,7 @@ async def start_booking(
     callback: CallbackQuery, state: FSMContext, db: Database, config: Config
 ) -> None:
     await callback.answer()
-    await reset_dialog(callback, state, db)
+    await state.clear()
     limit = _booking_limit(callback.from_user.id, config)
     if limit is not None:
         if len(await db.user_bookings(callback.from_user.id, timeutils.now())) >= limit:
@@ -123,7 +120,11 @@ async def pick_date(
 
 
 async def pick_trip(
-    callback: CallbackQuery, callback_data: TripCallback, state: FSMContext, db: Database
+    callback: CallbackQuery,
+    callback_data: TripCallback,
+    state: FSMContext,
+    db: Database,
+    config: Config,
 ) -> None:
     passengers = (await state.get_data())["passengers"]
     trip = await _available_trip(db, callback_data.schedule_id, passengers)
@@ -136,76 +137,7 @@ async def pick_trip(
         return
 
     await callback.answer()
-    await state.update_data(
-        schedule_id=trip.id, trip_time=timeutils.to_iso(trip.trip_datetime)
-    )
-    await state.set_state(BookingStates.phone)
-    await callback.bot.send_message(
-        callback.from_user.id,
-        texts.TRIP_CHOSEN.format(
-            dt=timeutils.format_datetime(trip.trip_datetime), count=passengers
-        ),
-        reply_markup=phone_kb(),
-    )
-    await callback.bot.send_message(
-        callback.from_user.id, texts.ASK_PHONE, reply_markup=skip_phone_kb(trip.id)
-    )
-
-
-def normalize_phone(text: str) -> str | None:
-    cleaned = re.sub(r"[ ()\-]", "", text.strip())
-    return cleaned if re.fullmatch(r"\+?[0-9]{7,15}", cleaned) else None
-
-
-async def enter_contact(
-    message: Message, state: FSMContext, db: Database, config: Config
-) -> None:
-    contact = message.contact
-    if contact.user_id != message.from_user.id:
-        await message.answer(texts.FOREIGN_CONTACT)
-        return
-    phone = normalize_phone(contact.phone_number)
-    if phone is None:
-        await message.answer(texts.BAD_PHONE)
-        return
-    phone = phone if phone.startswith("+") else f"+{phone}"
-    await _save_booking(message.bot, message.from_user, state, db, config, phone)
-
-
-async def enter_phone(
-    message: Message, state: FSMContext, db: Database, config: Config
-) -> None:
-    phone = normalize_phone(message.text or "")
-    if phone is None:
-        await message.answer(texts.BAD_PHONE)
-        return
-    await _save_booking(message.bot, message.from_user, state, db, config, phone)
-
-
-async def skip_phone(
-    callback: CallbackQuery,
-    callback_data: SkipPhoneCallback,
-    state: FSMContext,
-    db: Database,
-    config: Config,
-) -> None:
-    data = await state.get_data()
-    if data.get("schedule_id") != callback_data.schedule_id:
-        await _answer_stale(callback, db, callback_data.schedule_id)
-        return
-    if await _available_trip(db, callback_data.schedule_id, data["passengers"]) is None:
-        await callback.answer(texts.TRIP_UNAVAILABLE, show_alert=True)
-        await callback.bot.send_message(
-            callback.from_user.id,
-            texts.TRIP_UNAVAILABLE,
-            reply_markup=await user_bottom_kb(db, callback.from_user.id),
-        )
-        await _ask_date(callback.bot, callback.from_user.id, state, db)
-        return
-    await callback.answer()
-    await _save_booking(
-        callback.bot, callback.from_user, state, db, config, texts.PHONE_NOT_GIVEN
-    )
+    await _save_booking(callback.bot, callback.from_user, state, db, config, trip)
 
 
 async def _answer_stale(
@@ -227,41 +159,34 @@ async def stale_trip(callback: CallbackQuery, db: Database) -> None:
     await _answer_stale(callback, db, data.schedule_id, data.stamp)
 
 
-async def stale_skip(
-    callback: CallbackQuery, callback_data: SkipPhoneCallback, db: Database
-) -> None:
-    await _answer_stale(callback, db, callback_data.schedule_id)
-
-
 async def _save_booking(
-    bot: Bot, user: User, state: FSMContext, db: Database, config: Config, phone: str
+    bot: Bot, user: User, state: FSMContext, db: Database, config: Config, trip: Schedule
 ) -> None:
-    data = await state.get_data()
+    passengers = (await state.get_data())["passengers"]
     result = await db.create_booking(
         user_id=user.id,
         username=user.username,
         first_name=user.first_name,
-        phone=phone,
-        schedule_id=data["schedule_id"],
-        passengers=data["passengers"],
+        phone=texts.PHONE_NOT_GIVEN,
+        schedule_id=trip.id,
+        passengers=passengers,
         current=timeutils.now(),
         max_active=_booking_limit(user.id, config),
-        expected_trip=timeutils.from_iso(data["trip_time"]),
+        expected_trip=trip.trip_datetime,
     )
 
     if result is BookingResult.OK:
         await state.clear()
-        trip = await db.get_schedule(data["schedule_id"])
         await bot.send_message(
             user.id,
             texts.BOOKING_CONFIRMED.format(
                 dt=timeutils.format_datetime(trip.trip_datetime),
-                count=data["passengers"],
+                count=passengers,
                 address=await db.get_pickup_address(),
             ),
             reply_markup=bottom_kb(),
         )
-        await bot.send_message(user.id, texts.INTRO)
+        await bot.send_message(user.id, texts.OFFER_REMINDER)
     elif result is BookingResult.DUPLICATE:
         await state.clear()
         await bot.send_message(
@@ -289,9 +214,5 @@ def create_router() -> Router:
     router.callback_query.register(pick_trip, TripCallback.filter(), BookingStates.time)
     router.message.register(enter_passengers, BookingStates.passengers)
     router.message.register(reject_typed_date, date_or_time)
-    router.callback_query.register(skip_phone, SkipPhoneCallback.filter(), BookingStates.phone)
-    router.message.register(enter_contact, BookingStates.phone, F.contact)
-    router.message.register(enter_phone, BookingStates.phone)
     router.callback_query.register(stale_trip, F.data.startswith("trip:"))
-    router.callback_query.register(stale_skip, SkipPhoneCallback.filter())
     return router

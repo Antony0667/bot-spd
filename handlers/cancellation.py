@@ -6,12 +6,11 @@ import texts
 import timeutils
 from database import Database
 from keyboards import CancelBookingCallback, MenuCallback, bookings_kb, cancel_only_kb
-from .common import reset_dialog
 
 
 async def list_bookings(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
     await callback.answer()
-    await reset_dialog(callback, state, db)
+    await state.clear()
     bookings = await db.user_bookings(callback.from_user.id, timeutils.now())
     if not bookings:
         await callback.bot.send_message(callback.from_user.id, texts.NO_BOOKINGS)

@@ -4,17 +4,13 @@ from aiogram.types import CallbackQuery
 
 import texts
 from config import Config
-from database import Database
 from keyboards import MenuCallback, admin_chat_kb
 from services.notifier import SendResult, safe_send
-from .common import reset_dialog
 
 
-async def contact_admin(
-    callback: CallbackQuery, state: FSMContext, config: Config, db: Database
-) -> None:
+async def contact_admin(callback: CallbackQuery, state: FSMContext, config: Config) -> None:
     await callback.answer()
-    await reset_dialog(callback, state, db)
+    await state.clear()
     user = callback.from_user
     result = await safe_send(
         callback.bot,

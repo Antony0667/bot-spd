@@ -36,10 +36,6 @@ class CancelBookingCallback(CallbackData, prefix="drop"):
     schedule_id: int
 
 
-class SkipPhoneCallback(CallbackData, prefix="skip"):
-    schedule_id: int
-
-
 class AdminCallback(CallbackData, prefix="admin"):
     action: str
 
@@ -90,17 +86,6 @@ def cancel_only_kb() -> ReplyKeyboardMarkup:
     )
 
 
-def phone_kb() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text=texts.BTN_SEND_CONTACT, request_contact=True)],
-            [KeyboardButton(text=texts.BTN_CANCEL)],
-        ],
-        resize_keyboard=True,
-        is_persistent=True,
-    )
-
-
 def book_kb() -> InlineKeyboardMarkup:
     return _column([(texts.BTN_CHOOSE_DATE, MenuCallback(action="book"))])
 
@@ -111,10 +96,6 @@ def main_menu_kb() -> InlineKeyboardMarkup:
         (texts.BTN_CANCEL_TRIP, MenuCallback(action="unbook")),
         (texts.BTN_CONTACT_ADMIN, MenuCallback(action="contact")),
     ])
-
-
-def skip_phone_kb(schedule_id: int) -> InlineKeyboardMarkup:
-    return _column([(texts.BTN_SKIP_PHONE, SkipPhoneCallback(schedule_id=schedule_id))])
 
 
 def dates_kb(days: list[date]) -> InlineKeyboardMarkup:

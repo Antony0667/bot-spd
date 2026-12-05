@@ -26,7 +26,6 @@ from keyboards import (
 from services.monitor import Monitor, NotifyReport
 from services.notifier import client_line, send_sequence, split_blocks, split_by_days
 from states import AdminStates
-from .common import reset_dialog
 
 MAX_CARS = 50
 MAX_SEATS = 60
@@ -49,9 +48,9 @@ async def cmd_admin(message: Message, state: FSMContext) -> None:
     await _show_admin_menu(message)
 
 
-async def ask_datetime(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
+async def ask_datetime(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
-    await reset_dialog(callback, state, db)
+    await state.clear()
     await state.set_state(AdminStates.trip_datetime)
     await callback.bot.send_message(callback.from_user.id, texts.ADMIN_ASK_DATETIME)
 
@@ -144,9 +143,9 @@ async def enter_seats(
     await _show_admin_menu(message)
 
 
-async def ask_delete(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
+async def ask_delete(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
-    await reset_dialog(callback, state, db)
+    await state.clear()
     await state.set_state(AdminStates.delete_datetime)
     await callback.bot.send_message(callback.from_user.id, texts.ADMIN_ASK_DELETE)
 
@@ -172,9 +171,9 @@ async def enter_delete_datetime(message: Message, state: FSMContext, db: Databas
     )
 
 
-async def abort_delete(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
+async def abort_delete(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
-    await reset_dialog(callback, state, db)
+    await state.clear()
     with suppress(TelegramAPIError):
         await callback.bot.edit_message_reply_markup(
             chat_id=callback.message.chat.id,
@@ -188,10 +187,10 @@ async def abort_delete(callback: CallbackQuery, state: FSMContext, db: Database)
 
 async def confirm_delete(
     callback: CallbackQuery, callback_data: DeleteTripCallback, state: FSMContext,
-    db: Database, monitor: Monitor,
+    monitor: Monitor,
 ) -> None:
     await callback.answer()
-    await reset_dialog(callback, state, db)
+    await state.clear()
     deleted = await monitor.delete_trip(callback_data.schedule_id, callback_data.stamp)
     if deleted is None:
         blocks = [texts.ADMIN_DELETE_GONE]
@@ -210,7 +209,7 @@ async def confirm_delete(
 
 async def ask_address(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
     await callback.answer()
-    await reset_dialog(callback, state, db)
+    await state.clear()
     await state.set_state(AdminStates.address)
     await callback.bot.send_message(
         callback.from_user.id,
@@ -231,7 +230,7 @@ async def enter_address(message: Message, state: FSMContext, db: Database) -> No
 
 async def choose_month(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
     await callback.answer()
-    await reset_dialog(callback, state, db)
+    await state.clear()
     trips = await db.upcoming_schedules(timeutils.now())
     if not trips:
         await callback.bot.send_message(callback.from_user.id, texts.ADMIN_NO_TRIPS)
@@ -260,7 +259,7 @@ async def show_month(
     callback: CallbackQuery, callback_data: MonthCallback, state: FSMContext, db: Database
 ) -> None:
     await callback.answer()
-    await reset_dialog(callback, state, db)
+    await state.clear()
     period = (callback_data.year, callback_data.month)
     trips = [
         t for t in await db.upcoming_schedules(timeutils.now())
