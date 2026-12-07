@@ -22,7 +22,6 @@ CREATE TABLE IF NOT EXISTS schedules (
     id            INTEGER PRIMARY KEY,
     trip_datetime TEXT    NOT NULL UNIQUE,
     cars_count    INTEGER NOT NULL CHECK (cars_count >= 0),
-    seats_per_car INTEGER NOT NULL CHECK (seats_per_car >= 1),
     total_seats   INTEGER NOT NULL,
     price          INTEGER,
     pickup_address TEXT
@@ -65,7 +64,9 @@ CREATE TABLE IF NOT EXISTS sheet_rows (
     price_override   INTEGER,
     address          TEXT    NOT NULL,
     address_override TEXT,
-    cars             INTEGER NOT NULL
+    cars             INTEGER NOT NULL,
+    booked           INTEGER,
+    total            INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS sheet_bookings (

@@ -19,7 +19,6 @@ from keyboards import book_kb
 from . import sheet_format as fmt
 from .monitor import Monitor
 from .notifier import SendResult, client_line, safe_send, split_blocks
-from .schedule_autofill import DEFAULT_SEATS_PER_CAR
 
 logger = logging.getLogger(__name__)
 
@@ -265,11 +264,13 @@ class SheetsSync:
             new, problem = fmt.parse_new_row(row.cells, current)
             if problem == "past" and not known_sheet:
                 continue
-            text = " | ".join(str(v) for v in row.cells[:5])
+            entered = tuple(str(v) for v in (*row.cells[:5], row.cells[6]))
+            text = " | ".join(entered)
             existing = await self.db.find_schedule(new.trip) if new else None
             if existing:
-                same = (new.address, new.price, new.cars) == (
-                    existing.address, existing.price, existing.cars_count
+                same = (new.address, new.price, new.cars, new.seats) == (
+                    existing.address, existing.price, existing.cars_count,
+                    max(existing.free_seats, 0),
                 )
                 if known_sheet and not same:
                     report.issues.append(texts.SHEETS_TRIP_EXISTS.format(row=text))
@@ -278,9 +279,8 @@ class SheetsSync:
             elif new:
                 await self._create_trip(new, report)
             else:
-                key = tuple(str(v) for v in row.cells[:5])
-                waiting[row.position] = key
-                if key not in self._waiting:
+                waiting[row.position] = entered
+                if entered not in self._waiting:
                     report.issues.append(texts.SHEETS_ROW_WAITING.format(
                         reason=texts.SHEETS_ROW_PROBLEMS[problem], row=text
                     ))
@@ -289,15 +289,14 @@ class SheetsSync:
 
     async def _create_trip(self, new: fmt.NewTrip, report: SyncReport) -> None:
         if not await self.db.add_schedule(
-            new.trip, new.cars, DEFAULT_SEATS_PER_CAR, new.price, new.address
+            new.trip, new.cars, new.seats, new.price, new.address
         ):
             return
         report.applied += 1
         dt = timeutils.format_datetime(new.trip)
         logger.info("Из таблицы: создан рейс %s", dt)
         report.issues.append(texts.SHEETS_TRIP_CREATED.format(
-            dt=dt, cars=new.cars, seats=DEFAULT_SEATS_PER_CAR,
-            total=new.cars * DEFAULT_SEATS_PER_CAR, price=new.price, address=new.address,
+            dt=dt, cars=new.cars, total=new.seats, price=new.price, address=new.address,
         ))
 
     def _describe(self, result: EditResult, report: SyncReport) -> None:
@@ -309,6 +308,11 @@ class SheetsSync:
                 "Из таблицы: рейс %s, %s = %r", dt, result.field,
                 result.edit.changes[result.field],
             )
+            changes = result.edit.changes
+            if result.field == "cars" and changes["cars"] and "seats" not in changes:
+                report.issues.append(texts.SHEETS_CARS_ONLY.format(
+                    dt=dt, cars=changes["cars"], total=result.total
+                ))
             if result.field == "trip" and result.bookings:
                 lines = [f"{n}. {client_line(b)}" for n, b in enumerate(result.bookings, 1)]
                 report.issues.append("\n".join([
@@ -323,6 +327,7 @@ class SheetsSync:
             "conflict": texts.SHEETS_CONFLICT,
             "busy": texts.SHEETS_TIME_BUSY,
             "past": texts.SHEETS_TIME_PAST,
+            "closed": texts.SHEETS_CLOSED_SEATS,
         }[result.status]
         report.issues.append(template.format(dt=dt, field=texts.SHEETS_FIELDS[result.field]))
 

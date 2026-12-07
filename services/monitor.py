@@ -63,9 +63,6 @@ class Monitor:
 
     async def check_schedules(self) -> None:
         async with self._lock:
-            fixed = await self.db.sync_total_seats()
-            if fixed:
-                logger.info("Пересчитано total_seats у рейсов: %d", fixed)
             trips = await self.db.upcoming_schedules(timeutils.now())
             logger.info(
                 "Проверка расписания: рейсов %d, свободных мест %d",
@@ -127,7 +124,7 @@ class Monitor:
             if trip is None or trip_time <= timeutils.now():
                 return None
             if trip.cars_count:
-                await self.db.save_schedule(trip_time, 0, trip.seats_per_car)
+                await self.db.save_schedule(trip_time, 0, 0)
                 await self.db.clear_overbooking(trip.id)
                 trip = await self.db.get_schedule(trip.id)
             bookings = await self.db.schedule_bookings(trip.id)

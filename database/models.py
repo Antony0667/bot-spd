@@ -7,7 +7,6 @@ class Schedule:
     id: int
     trip_datetime: datetime
     cars_count: int
-    seats_per_car: int
     total_seats: int
     booked_seats: int
     price: int
@@ -48,6 +47,14 @@ class SheetRow:
     address: str
     address_override: str | None
     cars: int
+    booked: int | None = None
+    total: int | None = None
+
+    @property
+    def free(self) -> int | None:
+        if self.total is None or self.booked is None:
+            return None
+        return max(self.total - self.booked, 0)
 
 
 @dataclass(frozen=True)
@@ -62,3 +69,4 @@ class EditResult:
     field: str
     status: str
     bookings: tuple[Booking, ...] = ()
+    total: int = 0

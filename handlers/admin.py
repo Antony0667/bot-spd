@@ -24,7 +24,7 @@ from keyboards import (
     months_kb,
     price_target_kb,
 )
-from limits import MAX_ADDRESS, MAX_CARS, MAX_PRICE, MAX_SEATS
+from limits import MAX_ADDRESS, MAX_CARS, MAX_PRICE, MAX_TOTAL_SEATS
 from services.monitor import Monitor, NotifyReport
 from services.notifier import client_line, send_sequence, split_blocks, split_by_days
 from services.sheets import SheetsSync
@@ -69,7 +69,7 @@ async def enter_datetime(message: Message, state: FSMContext, db: Database) -> N
     await state.set_state(AdminStates.cars)
     if existing:
         await message.answer(texts.ADMIN_EXISTING.format(
-            dt=dt, cars=existing.cars_count, seats=existing.seats_per_car,
+            dt=dt, cars=existing.cars_count, total=existing.total_seats,
             booked=existing.booked_seats, max_cars=MAX_CARS,
         ))
     else:
@@ -89,7 +89,7 @@ async def enter_cars(
         return
     await state.update_data(cars=cars)
     await state.set_state(AdminStates.seats)
-    await message.answer(texts.ADMIN_ASK_SEATS.format(max_seats=MAX_SEATS))
+    await message.answer(texts.ADMIN_ASK_SEATS.format(max_seats=MAX_TOTAL_SEATS))
 
 
 async def _close_trip(
@@ -121,9 +121,9 @@ async def _close_trip(
 async def enter_seats(
     message: Message, state: FSMContext, db: Database, monitor: Monitor, sheets: SheetsSync
 ) -> None:
-    seats = _parse_number(message.text, 1, MAX_SEATS)
+    seats = _parse_number(message.text, 1, MAX_TOTAL_SEATS)
     if seats is None:
-        await message.answer(texts.ADMIN_BAD_SEATS.format(max_seats=MAX_SEATS))
+        await message.answer(texts.ADMIN_BAD_SEATS.format(max_seats=MAX_TOTAL_SEATS))
         return
 
     data = await state.get_data()
@@ -139,7 +139,7 @@ async def enter_seats(
     trip = await db.get_schedule(schedule_id)
     reply = texts.ADMIN_SAVED.format(
         dt=timeutils.format_datetime(trip.trip_datetime), cars=trip.cars_count,
-        seats=trip.seats_per_car, total=trip.total_seats, booked=trip.booked_seats,
+        total=trip.total_seats, booked=trip.booked_seats,
     )
     if trip_time.date() > timeutils.last_booking_date(timeutils.now().date()):
         reply += texts.ADMIN_FAR_TRIP

@@ -50,7 +50,6 @@ def _schedule(row: aiosqlite.Row) -> Schedule:
         id=row["id"],
         trip_datetime=timeutils.from_iso(row["trip_datetime"]),
         cars_count=row["cars_count"],
-        seats_per_car=row["seats_per_car"],
         total_seats=row["total_seats"],
         booked_seats=row["booked_seats"],
         price=row["effective_price"],
@@ -115,13 +114,25 @@ class Database:
                 (str(DEFAULT_PRICE),),
             )
         await self._init_visa_reminders()
-        await self._add_price_columns()
+        await self._add_columns()
+        await self._drop_seats_per_car()
 
-    async def _add_price_columns(self) -> None:
+    async def _drop_seats_per_car(self) -> None:
+        async with self._transaction() as conn:
+            rows = await conn.execute_fetchall("PRAGMA table_info(schedules)")
+            if "seats_per_car" in {row["name"] for row in rows}:
+                await conn.execute(
+                    "UPDATE schedules SET total_seats = cars_count * seats_per_car"
+                )
+                await conn.execute("ALTER TABLE schedules DROP COLUMN seats_per_car")
+
+    async def _add_columns(self) -> None:
         added = (
             ("schedules", "price", "INTEGER"),
             ("schedules", "pickup_address", "TEXT"),
             ("bookings", "price_per_seat", "INTEGER"),
+            ("sheet_rows", "booked", "INTEGER"),
+            ("sheet_rows", "total", "INTEGER"),
         )
         async with self._transaction() as conn:
             for table, column, kind in added:
@@ -200,6 +211,8 @@ class Database:
                 address=r["address"],
                 address_override=r["address_override"],
                 cars=r["cars"],
+                booked=r["booked"],
+                total=r["total"],
             )
             for r in await self._fetch_all("SELECT * FROM sheet_rows ORDER BY position")
         ]
@@ -214,11 +227,12 @@ class Database:
             await conn.execute("DELETE FROM sheet_rows")
             await conn.executemany(
                 "INSERT INTO sheet_rows (position, schedule_id, trip_datetime, price, "
-                "price_override, address, address_override, cars) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "price_override, address, address_override, cars, booked, total) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     (n, r.schedule_id, timeutils.to_iso(r.trip_datetime), r.price,
-                     r.price_override, r.address, r.address_override, r.cars)
+                     r.price_override, r.address, r.address_override, r.cars,
+                     r.booked, r.total)
                     for n, r in enumerate(rows)
                 ],
             )
@@ -291,16 +305,7 @@ class Database:
             )
             results.append(EditResult(edit, "trip", "applied", bookings))
 
-        if "cars" in changes and changes["cars"] != row["cars_count"]:
-            if row["cars_count"] != base.cars:
-                results.append(EditResult(edit, "cars", "conflict"))
-            else:
-                await conn.execute(
-                    "UPDATE schedules SET cars_count = ?, total_seats = ? * seats_per_car "
-                    "WHERE id = ?",
-                    (changes["cars"], changes["cars"], base.schedule_id),
-                )
-                results.append(EditResult(edit, "cars", "applied"))
+        results.extend(await self._apply_capacity(conn, edit, row))
 
         overrides = (
             ("price", "price", base.price_override),
@@ -317,6 +322,50 @@ class Database:
                     (changes[field], base.schedule_id),
                 )
                 results.append(EditResult(edit, field, "applied"))
+        return results
+
+    async def _apply_capacity(
+        self, conn: aiosqlite.Connection, edit: SheetEdit, row: aiosqlite.Row
+    ) -> list[EditResult]:
+        base, changes = edit.base, edit.changes
+        results: list[EditResult] = []
+        cars, total = row["cars_count"], row["total_seats"]
+        if "cars" in changes and changes["cars"] != cars:
+            if cars != base.cars:
+                results.append(EditResult(edit, "cars", "conflict"))
+            else:
+                cars = changes["cars"]
+                if cars and not row["cars_count"]:
+                    total = list(await conn.execute_fetchall(
+                        "SELECT COALESCE(SUM(passengers_count), 0) AS n "
+                        "FROM bookings WHERE schedule_id = ?",
+                        (base.schedule_id,),
+                    ))[0]["n"]
+        if not cars:
+            total = 0
+
+        if "seats" in changes:
+            booked, free = changes["seats"]
+            wanted = booked + free
+            if not cars:
+                if free:
+                    results.append(EditResult(edit, "seats", "closed"))
+            elif wanted != row["total_seats"]:
+                if row["total_seats"] != base.total:
+                    results.append(EditResult(edit, "seats", "conflict"))
+                else:
+                    total = wanted
+                    results.append(EditResult(edit, "seats", "applied", total=total))
+            else:
+                total = wanted
+
+        if cars != row["cars_count"]:
+            results.append(EditResult(edit, "cars", "applied", total=total))
+        if (cars, total) != (row["cars_count"], row["total_seats"]):
+            await conn.execute(
+                "UPDATE schedules SET cars_count = ?, total_seats = ? WHERE id = ?",
+                (cars, total, base.schedule_id),
+            )
         return results
 
     async def _move_trip(
@@ -358,19 +407,18 @@ class Database:
         rows = await self._fetch_all(sql, (timeutils.to_iso(trip),))
         return _schedule(rows[0]) if rows else None
 
-    async def save_schedule(self, trip: datetime, cars: int, seats_per_car: int) -> int:
+    async def save_schedule(self, trip: datetime, cars: int, total_seats: int) -> int:
         async with self._transaction() as conn:
             rows = await conn.execute_fetchall(
                 """
-                INSERT INTO schedules (trip_datetime, cars_count, seats_per_car, total_seats)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO schedules (trip_datetime, cars_count, total_seats)
+                VALUES (?, ?, ?)
                 ON CONFLICT (trip_datetime) DO UPDATE SET
-                    cars_count    = excluded.cars_count,
-                    seats_per_car = excluded.seats_per_car,
-                    total_seats   = excluded.total_seats
+                    cars_count  = excluded.cars_count,
+                    total_seats = excluded.total_seats
                 RETURNING id
                 """,
-                (timeutils.to_iso(trip), cars, seats_per_car, cars * seats_per_car),
+                (timeutils.to_iso(trip), cars, total_seats if cars else 0),
             )
             schedule_id = list(rows)[0]["id"]
             await conn.execute(
@@ -379,15 +427,15 @@ class Database:
             return schedule_id
 
     async def add_schedule(
-        self, trip: datetime, cars: int, seats_per_car: int, price: int, address: str
+        self, trip: datetime, cars: int, total_seats: int, price: int, address: str
     ) -> bool:
         trip_iso = timeutils.to_iso(trip)
         async with self._transaction() as conn:
             cursor = await conn.execute(
-                "INSERT INTO schedules (trip_datetime, cars_count, seats_per_car, total_seats, "
-                "price, pickup_address) VALUES (?, ?, ?, ?, ?, ?) "
+                "INSERT INTO schedules (trip_datetime, cars_count, total_seats, "
+                "price, pickup_address) VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT (trip_datetime) DO NOTHING",
-                (trip_iso, cars, seats_per_car, cars * seats_per_car, price, address),
+                (trip_iso, cars, total_seats, price, address),
             )
             if cursor.rowcount != 1:
                 return False
@@ -413,7 +461,7 @@ class Database:
             return bookings
 
     async def add_trips_to_empty_days(
-        self, trips: list[datetime], cars: int, seats_per_car: int
+        self, trips: list[datetime], cars: int, total_seats: int
     ) -> int:
         async with self._transaction() as conn:
             busy = {
@@ -424,24 +472,16 @@ class Database:
                 )
             }
             rows = [
-                (timeutils.to_iso(trip), cars, seats_per_car, cars * seats_per_car)
+                (timeutils.to_iso(trip), cars, total_seats)
                 for trip in trips
                 if trip.date().isoformat() not in busy
             ]
             await conn.executemany(
-                "INSERT INTO schedules (trip_datetime, cars_count, seats_per_car, total_seats) "
-                "VALUES (?, ?, ?, ?)",
+                "INSERT INTO schedules (trip_datetime, cars_count, total_seats) "
+                "VALUES (?, ?, ?)",
                 rows,
             )
             return len(rows)
-
-    async def sync_total_seats(self) -> int:
-        async with self._transaction() as conn:
-            cursor = await conn.execute(
-                "UPDATE schedules SET total_seats = cars_count * seats_per_car "
-                "WHERE total_seats != cars_count * seats_per_car"
-            )
-            return cursor.rowcount
 
     async def create_booking(
         self,
@@ -459,7 +499,7 @@ class Database:
     ) -> BookingResult:
         async with self._transaction() as conn:
             rows = list(await conn.execute_fetchall(
-                "SELECT trip_datetime, cars_count * seats_per_car AS total, "
+                "SELECT trip_datetime, total_seats AS total, "
                 f"COALESCE(price, {_PRICE_SQL}) AS price "
                 "FROM schedules WHERE id = ?",
                 (schedule_id,),

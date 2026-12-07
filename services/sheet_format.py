@@ -1,11 +1,15 @@
 import re
+from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from itertools import accumulate
 
 import timeutils
 from database import Booking, Schedule, SheetEdit, SheetRow
-from limits import MAX_ADDRESS, MAX_CARS, MAX_PRICE, VISA_REMINDER_DELAY
+from limits import (
+    MAX_ADDRESS, MAX_CARS, MAX_PRICE, MAX_TOTAL_SEATS, VISA_REMINDER_DELAY,
+)
 
 SCHEDULE_HEADER = [
     "Дата", "Время отправления", "Адрес сбора", "Цена за место", "Кол-во машин",
@@ -60,19 +64,24 @@ def snapshot_row(trip: Schedule) -> SheetRow:
         address=trip.address,
         address_override=trip.address_override,
         cars=trip.cars_count,
+        booked=trip.booked_seats,
+        total=trip.total_seats,
     )
 
 
 def car_labels(bookings: list[Booking], trip: Schedule) -> dict[int, str | int]:
     labels: dict[int, str | int] = {}
+    cars = max(trip.cars_count, 1)
+    size, extra = divmod(trip.total_seats, cars)
+    ends = list(accumulate(size + (n < extra) for n in range(cars)))
     taken = 0
     for booking in bookings:
         if taken + booking.passengers_count > trip.total_seats:
             labels[booking.id] = "нет места"
             continue
-        first = taken // trip.seats_per_car + 1
+        first = bisect_right(ends, taken) + 1
         taken += booking.passengers_count
-        last = (taken - 1) // trip.seats_per_car + 1
+        last = bisect_right(ends, taken - 1) + 1
         labels[booking.id] = first if first == last else f"{first}-{last}"
     return labels
 
@@ -215,10 +224,11 @@ class NewTrip:
     address: str
     price: int
     cars: int
+    seats: int
 
 
 def parse_new_row(row: list, current: datetime) -> tuple[NewTrip | None, str | None]:
-    if any(str(v).strip() == "" for v in row[:5]):
+    if any(str(v).strip() == "" for v in (*row[:5], row[6])):
         return None, "incomplete"
     day, time = parse_date_cell(row[0]), parse_time_cell(row[1])
     if day is None:
@@ -237,7 +247,10 @@ def parse_new_row(row: list, current: datetime) -> tuple[NewTrip | None, str | N
     cars = _parse_int(row[4], 1, MAX_CARS)
     if cars is _INVALID:
         return None, "cars"
-    return NewTrip(trip, address, price, cars), None
+    seats = _parse_int(row[6], 1, MAX_TOTAL_SEATS)
+    if seats is _INVALID:
+        return None, "seats"
+    return NewTrip(trip, address, price, cars, seats), None
 
 
 @dataclass(frozen=True)
@@ -255,7 +268,7 @@ class Parsed:
 
 
 def _editable(row: list) -> tuple:
-    return tuple(str(v) for v in row[:5])
+    return tuple(str(v) for v in (*row[:5], row[6]))
 
 
 def _shown(base: SheetRow) -> list:
@@ -265,6 +278,8 @@ def _shown(base: SheetRow) -> list:
         base.address,
         base.price,
         base.cars,
+        base.booked,
+        base.free,
     ]
 
 
@@ -303,10 +318,10 @@ def _slot(row: list) -> tuple[str | None, str | None]:
 
 def _split_typed(rows: list[list], snapshot: list[SheetRow]) -> tuple[list[list], list[list]]:
     known = {_slot(_shown(base)) for base in snapshot}
-    taken = {_slot(r) for r in rows if not is_blank(r[5:])}
+    taken = {_slot(r) for r in rows if not is_blank(r[5:6])}
     written, typed = [], []
     for row in rows:
-        new = is_blank(row[5:]) and (_slot(row) not in known or _slot(row) in taken)
+        new = is_blank(row[5:6]) and (_slot(row) not in known or _slot(row) in taken)
         (typed if new else written).append(row)
     return written, typed
 
@@ -356,6 +371,14 @@ def parse_edits(values: list[list], snapshot: list[SheetRow]) -> Parsed:
                 result.invalid.append((base, "cars", row[4]))
             elif cars != base.cars:
                 changes["cars"] = cars
+
+        if base.free is not None and str(row[6]).strip() and str(row[6]) != str(base.free):
+            seats = _parse_int(row[6], 0, MAX_TOTAL_SEATS)
+            if seats is _INVALID:
+                result.invalid.append((base, "seats", row[6]))
+            elif seats != base.free:
+                booked = _parse_int(row[5], 0, MAX_TOTAL_SEATS)
+                changes["seats"] = (base.booked if booked is _INVALID else booked, seats)
 
         if changes:
             result.edits.append(SheetEdit(base, changes))
