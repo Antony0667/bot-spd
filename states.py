@@ -14,5 +14,3 @@ class AdminStates(StatesGroup):
     seats = State()
     address = State()
     delete_datetime = State()
-    price_target = State()
-    price_value = State()

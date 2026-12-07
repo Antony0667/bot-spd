@@ -14,9 +14,19 @@ async def user_bottom_kb(db: Database, user_id: int) -> ReplyKeyboardMarkup:
 
 
 async def show_main_menu(bot: Bot, chat_id: int, db: Database) -> None:
-    price = await db.get_price()
-    differs = any(t.price != price for t in await db.upcoming_schedules(timeutils.now()))
-    text = texts.MAIN_MENU.format(price=price, note=texts.PRICE_MAY_DIFFER if differs else "")
+    current = timeutils.now()
+    last_day = timeutils.last_booking_date(current.date())
+    prices = {
+        t.price for t in await db.upcoming_schedules(current)
+        if t.cars_count and t.trip_datetime.date() <= last_day
+    }
+    if not prices:
+        price = texts.PRICE_ON_CHOICE
+    elif len(prices) == 1:
+        price = texts.PRICE_SINGLE.format(price=min(prices))
+    else:
+        price = texts.PRICE_RANGE.format(low=min(prices), high=max(prices))
+    text = texts.MAIN_MENU.format(price=price)
     await bot.send_message(chat_id, text, reply_markup=main_menu_kb())
 
 

@@ -60,7 +60,6 @@ def snapshot_row(trip: Schedule) -> SheetRow:
         schedule_id=trip.id,
         trip_datetime=trip.trip_datetime,
         price=trip.price,
-        price_override=trip.price_override,
         address=trip.address,
         address_override=trip.address_override,
         cars=trip.cars_count,
@@ -268,7 +267,7 @@ class Parsed:
 
 
 def _editable(row: list) -> tuple:
-    return tuple(str(v) for v in (*row[:5], row[6]))
+    return tuple(str(v) for v in (*row[:3], row[4], row[6]))
 
 
 def _shown(base: SheetRow) -> list:
@@ -326,6 +325,40 @@ def _split_typed(rows: list[list], snapshot: list[SheetRow]) -> tuple[list[list]
     return written, typed
 
 
+@dataclass
+class Prices:
+    values: dict[datetime, int]
+    invalid: dict[datetime, object]
+    ambiguous: list[datetime]
+
+
+def parse_prices(values: list[list]) -> Prices:
+    trips: dict[datetime, list[list]] = {}
+    for raw in values:
+        row = schedule_cells(raw)
+        day, time = _slot(row)
+        trip = timeutils.parse_datetime(f"{time} {day}") if day and time else None
+        if trip:
+            trips.setdefault(trip, []).append(row)
+
+    result = Prices({}, {}, [])
+    for trip, rows in trips.items():
+        written = [r for r in rows if not is_blank(r[5:6])]
+        entered = [r[3] for r in written or rows if str(r[3]).strip()]
+        found = set()
+        for value in entered:
+            price = _parse_int(value, 1, MAX_PRICE)
+            if price is _INVALID:
+                result.invalid[trip] = value
+            else:
+                found.add(price)
+        if len(found) == 1:
+            result.values[trip] = found.pop()
+        elif found:
+            result.ambiguous.append(trip)
+    return result
+
+
 def parse_edits(values: list[list], snapshot: list[SheetRow]) -> Parsed:
     numbered = [(n, schedule_cells(r)) for n, r in enumerate(values)]
     numbered = [(n, r) for n, r in numbered if not is_blank(r)]
@@ -357,13 +390,6 @@ def parse_edits(values: list[list], snapshot: list[SheetRow]) -> Parsed:
                 result.invalid.append((base, "address", row[2]))
             elif address != base.address:
                 changes["address"] = address or None
-
-        if str(row[3]) != str(was[3]):
-            price = None if str(row[3]).strip() == "" else _parse_int(row[3], 1, MAX_PRICE)
-            if price is _INVALID:
-                result.invalid.append((base, "price", row[3]))
-            elif price != base.price:
-                changes["price"] = price
 
         if str(row[4]) != str(was[4]):
             cars = _parse_int(row[4], 0, MAX_CARS)

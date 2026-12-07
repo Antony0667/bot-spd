@@ -22,9 +22,8 @@ from keyboards import (
     cancel_notify_kb,
     delete_trip_kb,
     months_kb,
-    price_target_kb,
 )
-from limits import MAX_ADDRESS, MAX_CARS, MAX_PRICE, MAX_TOTAL_SEATS
+from limits import MAX_ADDRESS, MAX_CARS, MAX_TOTAL_SEATS
 from services.monitor import Monitor, NotifyReport
 from services.notifier import client_line, send_sequence, split_blocks, split_by_days
 from services.sheets import SheetsSync
@@ -241,85 +240,6 @@ async def enter_address(
     await _show_admin_menu(message)
 
 
-async def ask_price(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
-    await callback.answer()
-    await state.clear()
-    await callback.bot.send_message(
-        callback.from_user.id, texts.ADMIN_CHOOSE_PRICE,
-        reply_markup=price_target_kb(await db.get_price()),
-    )
-
-
-async def ask_common_price(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
-    await callback.answer()
-    await state.clear()
-    await state.set_state(AdminStates.price_value)
-    await callback.bot.send_message(
-        callback.from_user.id,
-        texts.ADMIN_ASK_PRICE_COMMON.format(price=await db.get_price(), max_price=MAX_PRICE),
-    )
-
-
-async def ask_price_target(callback: CallbackQuery, state: FSMContext) -> None:
-    await callback.answer()
-    await state.clear()
-    await state.set_state(AdminStates.price_target)
-    await callback.bot.send_message(callback.from_user.id, texts.ADMIN_ASK_PRICE_TARGET)
-
-
-async def enter_price_target(message: Message, state: FSMContext, db: Database) -> None:
-    text = (message.text or "").strip()
-    moment = timeutils.parse_datetime(text)
-    day = timeutils.parse_date(text)
-    if moment is None and day is None:
-        await message.answer(texts.ADMIN_BAD_PRICE_TARGET)
-        return
-    trips = [
-        t for t in await db.upcoming_schedules(timeutils.now())
-        if t.trip_datetime == moment or t.trip_datetime.date() == day
-    ]
-    if not trips:
-        await message.answer(texts.ADMIN_PRICE_NO_TRIPS.format(target=text))
-        return
-    await state.update_data(trips=[timeutils.to_iso(t.trip_datetime) for t in trips], target=text)
-    await state.set_state(AdminStates.price_value)
-    lines = [
-        texts.ADMIN_PRICE_LINE.format(
-            dt=timeutils.format_datetime(t.trip_datetime), price=t.price
-        )
-        for t in trips
-    ]
-    await message.answer(texts.ADMIN_ASK_PRICE_TRIP.format(
-        trips="\n".join(lines), max_price=MAX_PRICE, price=await db.get_price()
-    ))
-
-
-async def enter_price(
-    message: Message, state: FSMContext, db: Database, sheets: SheetsSync
-) -> None:
-    data = await state.get_data()
-    trips = data.get("trips")
-    low = 0 if trips else 1
-    text = (message.text or "").strip()
-    if not re.fullmatch(r"[0-9]{1,7}", text) or not low <= int(text) <= MAX_PRICE:
-        await message.answer(texts.ADMIN_BAD_PRICE.format(low=low, max_price=MAX_PRICE))
-        return
-    price = int(text)
-    await state.clear()
-    if not trips:
-        await db.set_price(price)
-        reply = texts.ADMIN_PRICE_SAVED_COMMON.format(price=price)
-    else:
-        count = await db.set_trip_prices(
-            [timeutils.from_iso(t) for t in trips], price or None, timeutils.now()
-        )
-        template = texts.ADMIN_PRICE_SAVED_TRIP if price else texts.ADMIN_PRICE_RESET
-        reply = template.format(target=data["target"], price=price, count=count)
-    sheets.request()
-    await message.answer(reply)
-    await _show_admin_menu(message)
-
-
 async def sync_sheets(callback: CallbackQuery, state: FSMContext, sheets: SheetsSync) -> None:
     await callback.answer()
     await state.clear()
@@ -440,13 +360,6 @@ def create_router(admin_id: int) -> Router:
     router.callback_query.register(ask_address, AdminCallback.filter(F.action == "address"))
     router.callback_query.register(choose_month, AdminCallback.filter(F.action == "bookings"))
     router.callback_query.register(show_month, MonthCallback.filter())
-    router.callback_query.register(ask_price, AdminCallback.filter(F.action == "price"))
-    router.callback_query.register(
-        ask_common_price, AdminCallback.filter(F.action == "price_common")
-    )
-    router.callback_query.register(
-        ask_price_target, AdminCallback.filter(F.action == "price_trip")
-    )
     router.callback_query.register(sync_sheets, AdminCallback.filter(F.action == "sync"))
     router.callback_query.register(notify_clients, NotifyCallback.filter())
     router.message.register(enter_datetime, AdminStates.trip_datetime)
@@ -454,6 +367,4 @@ def create_router(admin_id: int) -> Router:
     router.message.register(enter_seats, AdminStates.seats)
     router.message.register(enter_address, AdminStates.address)
     router.message.register(enter_delete_datetime, AdminStates.delete_datetime)
-    router.message.register(enter_price_target, AdminStates.price_target)
-    router.message.register(enter_price, AdminStates.price_value)
     return router

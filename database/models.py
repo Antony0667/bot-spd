@@ -10,7 +10,6 @@ class Schedule:
     total_seats: int
     booked_seats: int
     price: int
-    price_override: int | None
     address: str
     address_override: str | None
 
@@ -43,7 +42,6 @@ class SheetRow:
     schedule_id: int
     trip_datetime: datetime
     price: int
-    price_override: int | None
     address: str
     address_override: str | None
     cars: int
