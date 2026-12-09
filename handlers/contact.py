@@ -5,16 +5,16 @@ from aiogram.types import CallbackQuery
 import texts
 from config import Config
 from keyboards import MenuCallback, admin_chat_kb
-from services.notifier import SendResult, safe_send
+from services.notifier import SendResult, notify_admins
 
 
 async def contact_admin(callback: CallbackQuery, state: FSMContext, config: Config) -> None:
     await callback.answer()
     await state.clear()
     user = callback.from_user
-    result = await safe_send(
+    result = await notify_admins(
         callback.bot,
-        config.admin_id,
+        config.admin_ids,
         texts.CONTACT_REQUEST.format(
             first_name=user.first_name,
             username=f"@{user.username}" if user.username else "без username",

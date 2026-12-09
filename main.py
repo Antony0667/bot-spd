@@ -29,7 +29,7 @@ def create_dispatcher(
     dp["config"] = config
     dp["monitor"] = monitor
     dp["sheets"] = sheets
-    dp.include_router(get_main_router(config.admin_id))
+    dp.include_router(get_main_router(config.admin_ids))
     return dp
 
 
@@ -49,7 +49,7 @@ async def main() -> None:
     dp = create_dispatcher(db, config, monitor, sheets)
     scheduler = create_scheduler(monitor, db, sheets)
     try:
-        await set_commands(bot, config.admin_id)
+        await set_commands(bot, config.admin_ids)
         await bot.delete_webhook()
         sheets.start()
         scheduler.start()

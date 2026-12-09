@@ -37,7 +37,7 @@ async def _available_trips(db: Database, passengers: int) -> list[Schedule]:
 
 
 def _booking_limit(user_id: int, config: Config) -> int | None:
-    return None if user_id == config.admin_id else MAX_ACTIVE_BOOKINGS
+    return None if user_id in config.admin_ids else MAX_ACTIVE_BOOKINGS
 
 
 async def _available_trip(db: Database, schedule_id: int, passengers: int) -> Schedule | None:

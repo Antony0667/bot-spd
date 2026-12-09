@@ -18,7 +18,7 @@ from database import Booking, Database, EditResult, SheetRow
 from keyboards import book_kb
 from . import sheet_format as fmt
 from .monitor import Monitor
-from .notifier import SendResult, client_line, safe_send, split_blocks
+from .notifier import SendResult, client_line, notify_admins, safe_send, split_blocks
 
 logger = logging.getLogger(__name__)
 
@@ -144,7 +144,7 @@ class SheetsSync:
         else:
             self._failures = 0
         for message in split_blocks(blocks, "\n\n"):
-            await safe_send(self.bot, self.config.admin_id, message)
+            await notify_admins(self.bot, self.config.admin_ids, message)
 
     async def _sync(self, report: SyncReport) -> None:
         schedule_ws, bookings_ws = await self._open()

@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Iterable
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
@@ -17,6 +18,7 @@ async def set_admin_commands(bot: Bot, admin_id: int) -> None:
         logger.warning("Не удалось установить меню команд администратора: %s", error)
 
 
-async def set_commands(bot: Bot, admin_id: int) -> None:
+async def set_commands(bot: Bot, admin_ids: Iterable[int]) -> None:
     await bot.set_my_commands(USER_COMMANDS, scope=BotCommandScopeDefault())
-    await set_admin_commands(bot, admin_id)
+    for admin_id in admin_ids:
+        await set_admin_commands(bot, admin_id)

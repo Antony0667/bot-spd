@@ -14,8 +14,8 @@ async def cmd_start(
 ) -> None:
     await state.clear()
     await show_start_screen(message, db)
-    if message.from_user.id == config.admin_id:
-        await set_admin_commands(message.bot, config.admin_id)
+    if message.from_user.id in config.admin_ids:
+        await set_admin_commands(message.bot, message.from_user.id)
 
 
 def create_router() -> Router:

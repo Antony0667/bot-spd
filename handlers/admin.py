@@ -346,10 +346,10 @@ async def notify_clients(
     await _send_notify_report(callback, report)
 
 
-def create_router(admin_id: int) -> Router:
+def create_router(admin_ids: Sequence[int]) -> Router:
     router = Router(name="admin")
-    router.message.filter(F.from_user.id == admin_id)
-    router.callback_query.filter(F.from_user.id == admin_id)
+    router.message.filter(F.from_user.id.in_(set(admin_ids)))
+    router.callback_query.filter(F.from_user.id.in_(set(admin_ids)))
 
     router.message.register(cmd_admin, Command("admin"))
     router.callback_query.register(ask_delete, AdminCallback.filter(F.action == "delete"))

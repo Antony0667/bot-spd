@@ -10,7 +10,7 @@ import timeutils
 from config import Config
 from database import Booking, Database, Schedule
 from keyboards import admin_chat_kb, book_kb, notify_kb, trip_stamp
-from .notifier import SendResult, client_line, safe_send, split_blocks
+from .notifier import SendResult, client_line, notify_admins, safe_send, split_blocks
 
 logger = logging.getLogger(__name__)
 
@@ -93,8 +93,8 @@ class Monitor:
         )
         for index, message in enumerate(messages):
             markup = notify_kb(trip.id) if index == len(messages) - 1 else None
-            result = await safe_send(
-                self.bot, self.config.admin_id, message, reply_markup=markup
+            result = await notify_admins(
+                self.bot, self.config.admin_ids, message, reply_markup=markup
             )
             if result is not SendResult.SENT:
                 logger.error("Тревога об овербукинге не доставлена админу, повторим позже")
@@ -239,8 +239,8 @@ class Monitor:
             return
         await self.db.mark_reminded(booking.id)
         if result is SendResult.UNREACHABLE:
-            await safe_send(
-                self.bot, self.config.admin_id,
+            await notify_admins(
+                self.bot, self.config.admin_ids,
                 texts.REMINDER_FAILED.format(dt=dt, client=client_line(booking)),
             )
 

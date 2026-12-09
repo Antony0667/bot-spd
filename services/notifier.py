@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from collections.abc import Iterable
 from enum import Enum, auto
 
 from aiogram import Bot
@@ -94,6 +95,24 @@ def split_by_days(
         messages.extend(full)
     messages.append(current)
     return messages
+
+
+async def notify_admins(bot: Bot, admin_ids: Iterable[int], text: str, **kwargs) -> SendResult:
+    """Рассылает сообщение каждому админу; сбой одного не мешает остальным.
+
+    SENT — если дошло хотя бы одному; UNREACHABLE — если все недоступны."""
+    results = []
+    for admin_id in admin_ids:
+        try:
+            results.append(await safe_send(bot, admin_id, text, **kwargs))
+        except Exception:
+            logger.exception("Не удалось отправить сообщение админу %s", admin_id)
+            results.append(SendResult.FAILED)
+    if SendResult.SENT in results:
+        return SendResult.SENT
+    if results and all(r is SendResult.UNREACHABLE for r in results):
+        return SendResult.UNREACHABLE
+    return SendResult.FAILED
 
 
 async def send_sequence(
