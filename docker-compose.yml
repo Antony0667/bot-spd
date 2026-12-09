@@ -6,7 +6,6 @@ services:
     env_file: .env
     environment:
       TZ: Europe/Belgrade
-      # База лежит в смонтированной папке, поэтому переживает пересборку контейнера.
       DB_PATH: data/visarun.db
     volumes:
       - ./data:/app/data
