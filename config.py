@@ -6,9 +6,10 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "visarun.db"
 
 load_dotenv(BASE_DIR / ".env")
+
+DB_PATH = BASE_DIR / (os.getenv("DB_PATH") or "visarun.db")
 
 
 @dataclass(frozen=True)

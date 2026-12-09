@@ -1,0 +1,13 @@
+services:
+  bot:
+    build: .
+    container_name: visarun-bot
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      TZ: Europe/Belgrade
+      # База лежит в смонтированной папке, поэтому переживает пересборку контейнера.
+      DB_PATH: data/visarun.db
+    volumes:
+      - ./data:/app/data
+      - ./credentials.json:/app/credentials.json:ro
