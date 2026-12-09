@@ -61,7 +61,6 @@ def snapshot_row(trip: Schedule) -> SheetRow:
         trip_datetime=trip.trip_datetime,
         price=trip.price,
         address=trip.address,
-        address_override=trip.address_override,
         cars=trip.cars_count,
         booked=trip.booked_seats,
         total=trip.total_seats,
@@ -267,7 +266,7 @@ class Parsed:
 
 
 def _editable(row: list) -> tuple:
-    return tuple(str(v) for v in (*row[:3], row[4], row[6]))
+    return tuple(str(v) for v in (*row[:2], row[4], row[6]))
 
 
 def _shown(base: SheetRow) -> list:
@@ -359,6 +358,40 @@ def parse_prices(values: list[list]) -> Prices:
     return result
 
 
+@dataclass
+class Addresses:
+    values: dict[datetime, str]
+    invalid: dict[datetime, object]
+    ambiguous: list[datetime]
+
+
+def parse_addresses(values: list[list]) -> Addresses:
+    trips: dict[datetime, list[list]] = {}
+    for raw in values:
+        row = schedule_cells(raw)
+        day, time = _slot(row)
+        trip = timeutils.parse_datetime(f"{time} {day}") if day and time else None
+        if trip:
+            trips.setdefault(trip, []).append(row)
+
+    result = Addresses({}, {}, [])
+    for trip, rows in trips.items():
+        written = [r for r in rows if not is_blank(r[5:6])]
+        entered = [r[2] for r in written or rows if str(r[2]).strip()]
+        found = set()
+        for value in entered:
+            address = str(value).strip()
+            if len(address) > MAX_ADDRESS:
+                result.invalid[trip] = value
+            else:
+                found.add(address)
+        if len(found) == 1:
+            result.values[trip] = found.pop()
+        elif found:
+            result.ambiguous.append(trip)
+    return result
+
+
 def parse_edits(values: list[list], snapshot: list[SheetRow]) -> Parsed:
     numbered = [(n, schedule_cells(r)) for n, r in enumerate(values)]
     numbered = [(n, r) for n, r in numbered if not is_blank(r)]
@@ -383,13 +416,6 @@ def parse_edits(values: list[list], snapshot: list[SheetRow]) -> Parsed:
                 result.invalid.append((base, "trip", row[1]))
             elif trip != base.trip_datetime:
                 changes["trip"] = trip
-
-        if str(row[2]) != was[2]:
-            address = str(row[2]).strip()
-            if len(address) > MAX_ADDRESS:
-                result.invalid.append((base, "address", row[2]))
-            elif address != base.address:
-                changes["address"] = address or None
 
         if str(row[4]) != str(was[4]):
             cars = _parse_int(row[4], 0, MAX_CARS)

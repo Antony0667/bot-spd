@@ -142,7 +142,6 @@ def admin_chat_kb(admin_username: str) -> InlineKeyboardMarkup:
 def admin_menu_kb() -> InlineKeyboardMarkup:
     return _column([
         (texts.BTN_ADMIN_SCHEDULE, AdminCallback(action="schedule")),
-        (texts.BTN_ADMIN_ADDRESS, AdminCallback(action="address")),
         (texts.BTN_ADMIN_BOOKINGS, AdminCallback(action="bookings")),
         (texts.BTN_ADMIN_DELETE, AdminCallback(action="delete")),
         (texts.BTN_ADMIN_SYNC, AdminCallback(action="sync")),

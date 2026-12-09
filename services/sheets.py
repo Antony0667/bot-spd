@@ -245,6 +245,7 @@ class SheetsSync:
         for result in results:
             self._describe(result, report)
         await self._apply_prices(values, current, report)
+        await self._apply_addresses(values, current, report)
         waiting = await self._add_trips(parsed.unknown, bool(snapshot), current, report)
         if report.applied:
             try:
@@ -275,6 +276,29 @@ class SheetsSync:
             logger.info(
                 "Из таблицы: рейс %s, цена = %s",
                 timeutils.format_datetime(trip), prices.values[trip],
+            )
+
+    async def _apply_addresses(
+        self, values: list[list], current: datetime, report: SyncReport
+    ) -> None:
+        addresses = fmt.parse_addresses(values)
+        upcoming = {t.trip_datetime for t in await self.db.upcoming_schedules(current)}
+        for trip, value in addresses.invalid.items():
+            if trip in upcoming:
+                report.issues.append(texts.SHEETS_BAD_VALUE.format(
+                    dt=timeutils.format_datetime(trip),
+                    field=texts.SHEETS_FIELDS["address"], value=str(value)[:100],
+                ))
+        for trip in addresses.ambiguous:
+            if trip in upcoming:
+                report.issues.append(texts.SHEETS_ADDRESS_AMBIGUOUS.format(
+                    dt=timeutils.format_datetime(trip)
+                ))
+        for trip in await self.db.apply_sheet_addresses(addresses.values, current):
+            report.applied += 1
+            logger.info(
+                "Из таблицы: рейс %s, адрес = %r",
+                timeutils.format_datetime(trip), addresses.values[trip],
             )
 
     async def _add_trips(

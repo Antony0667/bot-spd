@@ -12,5 +12,4 @@ class AdminStates(StatesGroup):
     trip_datetime = State()
     cars = State()
     seats = State()
-    address = State()
     delete_datetime = State()

@@ -62,7 +62,6 @@ CREATE TABLE IF NOT EXISTS sheet_rows (
     trip_datetime    TEXT    NOT NULL,
     price            INTEGER NOT NULL,
     address          TEXT    NOT NULL,
-    address_override TEXT,
     cars             INTEGER NOT NULL,
     booked           INTEGER,
     total            INTEGER

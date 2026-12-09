@@ -10,26 +10,23 @@ import timeutils
 from .models import Booking, EditResult, Schedule, SheetEdit, SheetRow
 from .schema import DEFAULT_PICKUP_ADDRESS, DEFAULT_PRICE, SCHEMA, VISA_REMINDERS_TABLE
 
-_ADDRESS_SQL = "(SELECT value FROM settings WHERE key = 'pickup_address')"
-
-_SCHEDULES_SQL = f"""
-SELECT s.*, COALESCE(SUM(b.passengers_count), 0) AS booked_seats,
-       COALESCE(s.pickup_address, {_ADDRESS_SQL}) AS effective_address
+_SCHEDULES_SQL = """
+SELECT s.*, COALESCE(SUM(b.passengers_count), 0) AS booked_seats
 FROM schedules s
 LEFT JOIN bookings b ON b.schedule_id = s.id
-{{where}}
+{where}
 GROUP BY s.id
 ORDER BY s.trip_datetime
 """
 
-_BOOKINGS_SQL = f"""
+_BOOKINGS_SQL = """
 SELECT b.*, s.trip_datetime,
-       COALESCE(s.pickup_address, {_ADDRESS_SQL}) AS address,
+       s.pickup_address AS address,
        v.id IS NOT NULL AS has_reminder
 FROM bookings b
 JOIN schedules s ON s.id = b.schedule_id
 LEFT JOIN visa_reminders v ON v.booking_id = b.id
-{{where}}
+{where}
 ORDER BY s.trip_datetime, b.created_at, b.id
 """
 
@@ -51,8 +48,7 @@ def _schedule(row: aiosqlite.Row) -> Schedule:
         total_seats=row["total_seats"],
         booked_seats=row["booked_seats"],
         price=row["price"],
-        address=row["effective_address"],
-        address_override=row["pickup_address"],
+        address=row["pickup_address"] or DEFAULT_PICKUP_ADDRESS,
     )
 
 
@@ -67,7 +63,7 @@ def _booking(row: aiosqlite.Row) -> Booking:
         passengers_count=row["passengers_count"],
         trip_datetime=timeutils.from_iso(row["trip_datetime"]),
         price_per_seat=row["price_per_seat"],
-        address=row["address"],
+        address=row["address"] or DEFAULT_PICKUP_ADDRESS,
         has_reminder=bool(row["has_reminder"]),
     )
 
@@ -102,14 +98,11 @@ class Database:
         async with self._connect() as conn:
             await conn.execute("PRAGMA journal_mode = WAL")
             await conn.executescript(SCHEMA)
-            await conn.execute(
-                "INSERT OR IGNORE INTO settings (key, value) VALUES ('pickup_address', ?)",
-                (DEFAULT_PICKUP_ADDRESS,),
-            )
         await self._init_visa_reminders()
         await self._add_columns()
         await self._drop_seats_per_car()
         await self._unify_prices()
+        await self._unify_addresses()
 
     async def _drop_seats_per_car(self) -> None:
         async with self._transaction() as conn:
@@ -134,6 +127,28 @@ class Database:
             columns = await conn.execute_fetchall("PRAGMA table_info(sheet_rows)")
             if "price_override" in {row["name"] for row in columns}:
                 await conn.execute("ALTER TABLE sheet_rows DROP COLUMN price_override")
+
+    async def _unify_addresses(self) -> None:
+        async with self._transaction() as conn:
+            rows = list(await conn.execute_fetchall(
+                "SELECT value FROM settings WHERE key = 'pickup_address'"
+            ))
+            address = rows[0]["value"] if rows else DEFAULT_PICKUP_ADDRESS
+            await conn.execute(
+                "UPDATE schedules SET pickup_address = ? WHERE pickup_address IS NULL",
+                (address,),
+            )
+            await conn.execute("DELETE FROM settings WHERE key = 'pickup_address'")
+            columns = await conn.execute_fetchall("PRAGMA table_info(sheet_rows)")
+            if "address_override" in {row["name"] for row in columns}:
+                await conn.execute("ALTER TABLE sheet_rows DROP COLUMN address_override")
+
+    async def _last_address(self, conn: aiosqlite.Connection) -> str:
+        rows = list(await conn.execute_fetchall(
+            "SELECT pickup_address FROM schedules WHERE pickup_address IS NOT NULL "
+            "ORDER BY trip_datetime DESC LIMIT 1"
+        ))
+        return rows[0]["pickup_address"] if rows else DEFAULT_PICKUP_ADDRESS
 
     async def _add_columns(self) -> None:
         added = (
@@ -166,18 +181,6 @@ class Database:
                 )
                 await conn.execute("DROP TABLE visa_reminders_old")
 
-    async def get_pickup_address(self) -> str:
-        rows = await self._fetch_all("SELECT value FROM settings WHERE key = 'pickup_address'")
-        return rows[0]["value"] if rows else DEFAULT_PICKUP_ADDRESS
-
-    async def set_pickup_address(self, address: str) -> None:
-        async with self._transaction() as conn:
-            await conn.execute(
-                "INSERT INTO settings (key, value) VALUES ('pickup_address', ?) "
-                "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                (address,),
-            )
-
     async def upcoming_bookings(self, current: datetime) -> list[Booking]:
         sql = _BOOKINGS_SQL.format(where="WHERE s.trip_datetime > ?")
         return [_booking(r) for r in await self._fetch_all(sql, (timeutils.to_iso(current),))]
@@ -192,7 +195,6 @@ class Database:
                 trip_datetime=timeutils.from_iso(r["trip_datetime"]),
                 price=r["price"],
                 address=r["address"],
-                address_override=r["address_override"],
                 cars=r["cars"],
                 booked=r["booked"],
                 total=r["total"],
@@ -210,12 +212,11 @@ class Database:
             await conn.execute("DELETE FROM sheet_rows")
             await conn.executemany(
                 "INSERT INTO sheet_rows (position, schedule_id, trip_datetime, price, "
-                "address, address_override, cars, booked, total) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "address, cars, booked, total) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     (n, r.schedule_id, timeutils.to_iso(r.trip_datetime), r.price,
-                     r.address, r.address_override, r.cars,
-                     r.booked, r.total)
+                     r.address, r.cars, r.booked, r.total)
                     for n, r in enumerate(rows)
                 ],
             )
@@ -289,17 +290,6 @@ class Database:
             results.append(EditResult(edit, "trip", "applied", bookings))
 
         results.extend(await self._apply_capacity(conn, edit, row))
-
-        address = changes.get("address", row["pickup_address"])
-        if "address" in changes and address != row["pickup_address"]:
-            if row["pickup_address"] != base.address_override:
-                results.append(EditResult(edit, "address", "conflict"))
-            else:
-                await conn.execute(
-                    "UPDATE schedules SET pickup_address = ? WHERE id = ?",
-                    (address, base.schedule_id),
-                )
-                results.append(EditResult(edit, "address", "applied"))
         return results
 
     async def apply_sheet_prices(
@@ -312,6 +302,22 @@ class Database:
                     "UPDATE schedules SET price = ? "
                     "WHERE trip_datetime = ? AND trip_datetime > ? AND price != ?",
                     (price, timeutils.to_iso(trip), timeutils.to_iso(current), price),
+                )
+                if cursor.rowcount:
+                    changed.append(trip)
+        return changed
+
+    async def apply_sheet_addresses(
+        self, addresses: dict[datetime, str], current: datetime
+    ) -> list[datetime]:
+        changed = []
+        async with self._transaction() as conn:
+            for trip, address in addresses.items():
+                cursor = await conn.execute(
+                    "UPDATE schedules SET pickup_address = ? "
+                    "WHERE trip_datetime = ? AND trip_datetime > ? "
+                    "AND pickup_address IS NOT ?",
+                    (address, timeutils.to_iso(trip), timeutils.to_iso(current), address),
                 )
                 if cursor.rowcount:
                     changed.append(trip)
@@ -404,14 +410,16 @@ class Database:
         async with self._transaction() as conn:
             rows = await conn.execute_fetchall(
                 """
-                INSERT INTO schedules (trip_datetime, cars_count, total_seats, price)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO schedules
+                    (trip_datetime, cars_count, total_seats, price, pickup_address)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT (trip_datetime) DO UPDATE SET
                     cars_count  = excluded.cars_count,
                     total_seats = excluded.total_seats
                 RETURNING id
                 """,
-                (timeutils.to_iso(trip), cars, total_seats if cars else 0, DEFAULT_PRICE),
+                (timeutils.to_iso(trip), cars, total_seats if cars else 0, DEFAULT_PRICE,
+                 await self._last_address(conn)),
             )
             schedule_id = list(rows)[0]["id"]
             await conn.execute(
@@ -464,14 +472,15 @@ class Database:
                     "UNION SELECT substr(trip_datetime, 1, 10) FROM cancelled_trips"
                 )
             }
+            address = await self._last_address(conn)
             rows = [
-                (timeutils.to_iso(trip), cars, total_seats, DEFAULT_PRICE)
+                (timeutils.to_iso(trip), cars, total_seats, DEFAULT_PRICE, address)
                 for trip in trips
                 if trip.date().isoformat() not in busy
             ]
             await conn.executemany(
-                "INSERT INTO schedules (trip_datetime, cars_count, total_seats, price) "
-                "VALUES (?, ?, ?, ?)",
+                "INSERT INTO schedules (trip_datetime, cars_count, total_seats, price, "
+                "pickup_address) VALUES (?, ?, ?, ?, ?)",
                 rows,
             )
             return len(rows)

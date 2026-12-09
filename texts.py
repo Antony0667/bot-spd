@@ -7,7 +7,6 @@ BTN_CONTACT_ADMIN = "Связь с Администратором"
 BTN_OPEN_ADMIN_CHAT = "Написать администратору"
 BTN_NOTIFY_CLIENTS = "Уведомить клиентов об отмене/переносе"
 BTN_ADMIN_SCHEDULE = "Расписание: добавить / изменить машины"
-BTN_ADMIN_ADDRESS = "Изменить адрес сбора"
 BTN_ADMIN_BOOKINGS = "Список записей"
 BTN_ADMIN_DELETE = "❌ Удалить / Отменить рейс"
 BTN_DELETE_CONFIRM = "Удалить рейс и уведомить клиентов"
@@ -134,11 +133,11 @@ ADMIN_BAD_DATETIME = "Неверный формат или несуществу�
 ADMIN_PAST_DATETIME = "Это время уже прошло. Введите будущие дату и время."
 ADMIN_EXISTING = (
     "Рейс {dt} уже есть: машин {cars}, мест всего {total}, занято {booked}.\n"
-    "Введите новое количество машин (0–{max_cars}):"
+    "Введите новое количество машин:"
 )
-ADMIN_ASK_CARS = "Новый рейс {dt}. Введите количество машин (1–{max_cars}):"
+ADMIN_ASK_CARS = "Новый рейс {dt}. Введите количество машин:"
 ADMIN_BAD_CARS = "Введите целое число от {min_cars} до {max_cars}."
-ADMIN_ASK_SEATS = "Введите общее количество мест на рейс, во всех машинах вместе (1–{max_seats}):"
+ADMIN_ASK_SEATS = "Введите количество мест:"
 ADMIN_BAD_SEATS = "Введите целое число от 1 до {max_seats}."
 ADMIN_SAVED = (
     "Рейс {dt} сохранён: машин {cars}, мест всего {total}. Занято: {booked}."
@@ -158,9 +157,6 @@ ADMIN_DELETE_CONFIRM = "Рейс {dt}. Записано клиентов: {clien
 ADMIN_DELETE_ABORTED = "Удаление рейса отменено."
 ADMIN_DELETE_GONE = "Этот рейс уже удалён или прошёл."
 ADMIN_DELETED = "Рейс {dt} удален, уведомления отправлены {count} клиентам."
-ADMIN_ASK_ADDRESS = "Текущий адрес сбора: {address}\n\nВведите новый адрес:"
-ADMIN_BAD_ADDRESS = "Отправьте адрес текстом, не длиннее {limit} символов."
-ADMIN_ADDRESS_SAVED = "Адрес сбора обновлён: {address}"
 ADMIN_NO_TRIPS = "Предстоящих рейсов пока нет"
 ADMIN_CHOOSE_MONTH = "Выберите месяц:"
 ADMIN_MONTH_HEADER = "📅 Записи за {month}"
@@ -169,10 +165,6 @@ ADMIN_MONTH_EMPTY = "За {month} предстоящих рейсов нет."
 ADMIN_TRIP_HEADER = "🚐 {dt} — машин: {cars}, занято: {booked}, свободно: {free}, цена: {price}"
 ADMIN_TRIP_OVERBOOKED = "⚠️ Овербукинг, не хватает мест: {count}"
 ADMIN_TRIP_NO_CLIENTS = "  Записей нет."
-ADMIN_ADDRESS_OWN = (
-    "\nУ рейсов с отдельным адресом из таблицы ({count}) он не изменился. Чтобы вернуть им "
-    "общий, очистите ячейку адреса в таблице."
-)
 ADMIN_SYNC_STARTED = "Синхронизирую с Google Таблицей…"
 ADMIN_SYNC_OK = (
     "Синхронизация выполнена. Правок из таблицы применено: {applied}.\n"
@@ -238,6 +230,9 @@ SHEETS_CLOSED_SEATS = (
 )
 SHEETS_PRICE_AMBIGUOUS = (
     "⚠️ Таблица, рейс {dt}: несколько строк с разными ценами, цена не изменена."
+)
+SHEETS_ADDRESS_AMBIGUOUS = (
+    "⚠️ Таблица, рейс {dt}: несколько строк с разными адресами, адрес не изменён."
 )
 SHEETS_TRIP_MOVED = (
     "ℹ️ Время рейса изменено из таблицы: {old} → {new}. Бот не сообщал об этом клиентам сразу, "

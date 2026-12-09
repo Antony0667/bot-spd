@@ -24,7 +24,7 @@ from keyboards import (
     delete_trip_kb,
     months_kb,
 )
-from limits import MAX_ADDRESS, MAX_CARS, MAX_TOTAL_SEATS
+from limits import MAX_CARS, MAX_TOTAL_SEATS
 from services.monitor import Monitor, NotifyReport
 from services.notifier import client_line, send_sequence, split_blocks, split_by_days
 from services.sheets import SheetsSync
@@ -70,10 +70,10 @@ async def enter_datetime(message: Message, state: FSMContext, db: Database) -> N
     if existing:
         await message.answer(texts.ADMIN_EXISTING.format(
             dt=dt, cars=existing.cars_count, total=existing.total_seats,
-            booked=existing.booked_seats, max_cars=MAX_CARS,
+            booked=existing.booked_seats,
         ))
     else:
-        await message.answer(texts.ADMIN_ASK_CARS.format(dt=dt, max_cars=MAX_CARS))
+        await message.answer(texts.ADMIN_ASK_CARS.format(dt=dt))
 
 
 async def enter_cars(
@@ -89,7 +89,7 @@ async def enter_cars(
         return
     await state.update_data(cars=cars)
     await state.set_state(AdminStates.seats)
-    await message.answer(texts.ADMIN_ASK_SEATS.format(max_seats=MAX_TOTAL_SEATS))
+    await message.answer(texts.ADMIN_ASK_SEATS)
 
 
 async def _close_trip(
@@ -213,34 +213,6 @@ async def confirm_delete(
     )
 
 
-async def ask_address(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
-    await callback.answer()
-    await state.clear()
-    await state.set_state(AdminStates.address)
-    await callback.bot.send_message(
-        callback.from_user.id,
-        texts.ADMIN_ASK_ADDRESS.format(address=await db.get_pickup_address()),
-    )
-
-
-async def enter_address(
-    message: Message, state: FSMContext, db: Database, sheets: SheetsSync
-) -> None:
-    address = (message.text or "").strip()
-    if not address or address.startswith("/") or len(address) > MAX_ADDRESS:
-        await message.answer(texts.ADMIN_BAD_ADDRESS.format(limit=MAX_ADDRESS))
-        return
-    await db.set_pickup_address(address)
-    sheets.request()
-    await state.clear()
-    reply = texts.ADMIN_ADDRESS_SAVED.format(address=address)
-    own = sum(t.address_override is not None for t in await db.upcoming_schedules(timeutils.now()))
-    if own:
-        reply += texts.ADMIN_ADDRESS_OWN.format(count=own)
-    await message.answer(reply)
-    await _show_admin_menu(message)
-
-
 async def sync_sheets(callback: CallbackQuery, state: FSMContext, sheets: SheetsSync) -> None:
     await callback.answer()
     await state.clear()
@@ -358,7 +330,6 @@ def create_router(admin_ids: Sequence[int]) -> Router:
     router.callback_query.register(confirm_delete, DeleteTripCallback.filter())
     router.callback_query.register(notify_closed, CancelNotifyCallback.filter())
     router.callback_query.register(ask_datetime, AdminCallback.filter(F.action == "schedule"))
-    router.callback_query.register(ask_address, AdminCallback.filter(F.action == "address"))
     router.callback_query.register(choose_month, AdminCallback.filter(F.action == "bookings"))
     router.callback_query.register(show_month, MonthCallback.filter())
     router.callback_query.register(sync_sheets, AdminCallback.filter(F.action == "sync"))
@@ -366,6 +337,5 @@ def create_router(admin_ids: Sequence[int]) -> Router:
     router.message.register(enter_datetime, AdminStates.trip_datetime)
     router.message.register(enter_cars, AdminStates.cars)
     router.message.register(enter_seats, AdminStates.seats)
-    router.message.register(enter_address, AdminStates.address)
     router.message.register(enter_delete_datetime, AdminStates.delete_datetime)
     return router

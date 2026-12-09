@@ -11,7 +11,6 @@ class Schedule:
     booked_seats: int
     price: int
     address: str
-    address_override: str | None
 
     @property
     def free_seats(self) -> int:
@@ -43,7 +42,6 @@ class SheetRow:
     trip_datetime: datetime
     price: int
     address: str
-    address_override: str | None
     cars: int
     booked: int | None = None
     total: int | None = None
