@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 import re
 from contextlib import suppress
 from datetime import date
