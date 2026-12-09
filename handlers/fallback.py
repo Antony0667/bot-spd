@@ -10,7 +10,7 @@ from .common import show_main_menu, user_bottom_kb
 async def unknown_message(message: Message, state: FSMContext, db: Database) -> None:
     await state.clear()
     await message.answer(texts.UNKNOWN, reply_markup=await user_bottom_kb(db, message.from_user.id))
-    await show_main_menu(message.bot, message.chat.id, db)
+    await show_main_menu(message.bot, message.chat.id)
 
 
 async def stale_callback(callback: CallbackQuery) -> None:
