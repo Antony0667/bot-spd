@@ -102,19 +102,17 @@ async def start_booking(
     await _ask_date(callback.bot, callback.from_user.id, state, db)
 
 
+def _passenger_limit(trip: Schedule) -> int:
+    return max(1, min(trip.free_seats, MAX_PASSENGERS))
+
+
 async def enter_passengers(
     message: Message, state: FSMContext, db: Database, config: Config, sheets: SheetsSync
 ) -> None:
-    text = (message.text or "").strip()
-    if not re.fullmatch(r"[0-9]{1,2}", text) or not 1 <= int(text) <= MAX_PASSENGERS:
-        await message.answer(texts.BAD_PASSENGERS)
-        return
-    passengers = int(text)
-
     data = await state.get_data()
     trip = await db.get_schedule(data["schedule_id"])
     if (
-        trip is None or trip.trip_datetime <= timeutils.now()
+        trip is None or trip.trip_datetime <= timeutils.now() or trip.free_seats < 1
         or trip_stamp(trip.trip_datetime) != data["stamp"]
     ):
         await message.answer(texts.TRIP_GONE)
@@ -124,8 +122,14 @@ async def enter_passengers(
         await message.answer(texts.PRICE_CHANGED)
         await _show_trips(message.bot, message.chat.id, state, db, trip.trip_datetime.date())
         return
-    if trip.free_seats < passengers:
-        await message.answer(texts.NOT_ENOUGH_SEATS.format(free=max(trip.free_seats, 0)))
+    text = (message.text or "").strip()
+    limit = _passenger_limit(trip)
+    if not re.fullmatch(r"[0-9]{1,2}", text) or not 1 <= int(text) <= MAX_PASSENGERS:
+        await message.answer(texts.BAD_PASSENGERS.format(limit=limit))
+        return
+    passengers = int(text)
+    if passengers > trip.free_seats:
+        await message.answer(texts.NOT_ENOUGH_SEATS.format(free=trip.free_seats))
         return
     await _save_booking(message.bot, message.from_user, state, db, config, sheets, trip, passengers)
 
@@ -176,8 +180,10 @@ async def pick_trip(
         texts.TRIP_CARD.format(
             date=timeutils.format_date(trip.trip_datetime.date()),
             time=trip.trip_datetime.strftime("%H:%M"),
-            price=trip.price, address=trip.address,
-        ) + "\n\n" + texts.ASK_PASSENGERS,
+            price=trip.price, address=trip.address, free=trip.free_seats,
+        ) + "\n\n" + texts.ASK_PASSENGERS.format(
+            free=trip.free_seats, limit=_passenger_limit(trip)
+        ),
     )
 
 
